@@ -381,7 +381,8 @@ public class BuildLogsExtension implements McpServerExtension {
     /**
      * Tail read. One full pass that counts total lines and keeps only the trailing slice that could
      * fall inside the requested window in a bounded ring buffer. Replaces the previous count-then-
-     * extract approach (two full passes) with a single pass.
+     * extract approach (two full passes) with a single pass. Only a window that reaches back past the
+     * ring buffer needs a second pass.
      */
     private BuildLogResponse readTail(Run<?, ?> run, Charset charset, long skip, int limit, int maxLimit)
             throws IOException {
@@ -392,12 +393,6 @@ public class BuildLogsExtension implements McpServerExtension {
             theoretical = -skip; // skip < 0 && limit > 0
         } else {
             theoretical = (-skip) + Math.abs((long) limit); // skip < 0 && limit < 0
-        }
-        if (theoretical > maxLimit) {
-            log.warn(
-                    "Requested end-relative window of {} lines exceeds the max of {}; older lines are not retained",
-                    theoretical,
-                    maxLimit);
         }
         int capacity = (int) Math.max(1, Math.min(theoretical, maxLimit));
 
@@ -419,6 +414,20 @@ public class BuildLogsExtension implements McpServerExtension {
             resolvedSkip = Math.max(0, total + skip - resolvedLimit);
         }
         long endExclusive = Math.min(resolvedSkip + resolvedLimit, total);
+
+        // The ring only holds the last `capacity` lines. A window that starts before them is read with
+        // a second pass from the front, which keeps just the requested lines.
+        if (resolvedSkip < total - capacity) {
+            BuildLogResponse window = readForward(
+                    run, charset, 0L, resolvedSkip, (int) (endExclusive - resolvedSkip), true, resolvedSkip);
+            return new BuildLogResponse(
+                    window.lines(),
+                    window.hasMoreContent(),
+                    window.startLine(),
+                    window.endLine(),
+                    total,
+                    window.nextCursor());
+        }
 
         List<String> lines = new ArrayList<>();
         long lastEndOffset = -1;
