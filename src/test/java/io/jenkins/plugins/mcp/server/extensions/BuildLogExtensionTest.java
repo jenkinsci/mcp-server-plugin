@@ -427,6 +427,35 @@ public class BuildLogExtensionTest {
     }
 
     @McpClientTest
+    void testEndRelativeReadFartherBackThanTheMaxLimit(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "far-tail-job");
+        project.setDefinition(new CpsFlowDefinition("for (int i = 1; i <= 30; i++) { echo \"LINE-\" + i }", true));
+        project.scheduleBuild2(0).get();
+        await().atMost(10, SECONDS).until(() -> project.getLastBuild() != null);
+
+        String maxLimit = BuildLogsExtension.class.getName() + ".limit.max";
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            // The windows as they are while the max limit is larger than the log.
+            Map<String, Object> older = getBuildLogResult(client, project.getFullName(), -30L, 5, null);
+            Map<String, Object> across = getBuildLogResult(client, project.getFullName(), -12L, 5, null);
+            Map<String, Object> backwards = getBuildLogResult(client, project.getFullName(), -8L, -5, null);
+            assertThat(toStringList(older.get("lines"))).hasSize(5);
+
+            // The max limit caps how many lines are returned, not how far from the end they may be.
+            System.setProperty(maxLimit, "10");
+            assertThat(getBuildLogResult(client, project.getFullName(), -30L, 5, null))
+                    .isEqualTo(older);
+            assertThat(getBuildLogResult(client, project.getFullName(), -12L, 5, null))
+                    .isEqualTo(across);
+            assertThat(getBuildLogResult(client, project.getFullName(), -8L, -5, null))
+                    .isEqualTo(backwards);
+        } finally {
+            System.clearProperty(maxLimit);
+        }
+    }
+
+    @McpClientTest
     void testDefaultWindowIsTail(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
             throws Exception {
         WorkflowJob project = jenkins.createProject(WorkflowJob.class, "default-tail-job");
