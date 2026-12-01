@@ -68,6 +68,7 @@ public class EndPointTest {
                             "getJobScm",
                             "getBuildScm",
                             "findJobsWithScmUrl",
+                            "scanMultibranchPipeline",
                             "getBuildChangeSets",
                             "getStatus",
                             "getTestResults",
@@ -121,7 +122,9 @@ public class EndPointTest {
                 assertReadOnly.accept(name);
             }
 
-            for (String name : new String[] {"triggerBuild", "rebuildBuild", "replayBuild", "createPipeline"}) {
+            for (String name : new String[] {
+                "triggerBuild", "rebuildBuild", "replayBuild", "createPipeline", "scanMultibranchPipeline"
+            }) {
                 assertDestructiveMutation.accept(name);
             }
 

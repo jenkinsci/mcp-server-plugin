@@ -458,6 +458,7 @@ The plugin provides the following built-in tools for interacting with Jenkins:
 - `getFlakyFailures`: Retrieve the flaky failures of a specific build or the last build — tests that failed and then passed on a retry. Also returns a compact summary by default: the build number, how many tests were flaky and how many attempts failed, plus each test's class name, test name and the message and type of every flaky attempt. Pass `summary=false` for each attempt's stack trace, `stdout` and `stderr`.
 
 #### SCM Integration
+- `scanMultibranchPipeline`: Schedule branch discovery for an existing Multibranch Pipeline. Pass the full path of the parent project as `jobFullName`, for example `folder/my-multibranch-pipeline`. Requires the Pipeline: Multibranch plugin and Job/Read and Job/Build permissions on the project. The tool returns `SCHEDULED`, `ALREADY_QUEUED`, or `ALREADY_RUNNING`, along with a `scanUrl` for the project's indexing page. When the response includes a `queueId`, pass it to `getQueueItem` as `id` to inspect the queue entry. Jenkins applies the project's configured branch discovery and build strategies.
 - `getJobScm`: Retrieve SCM configurations of a Jenkins job.
 - `getBuildScm`: Retrieve SCM configurations of a specific build.
 - `getBuildChangeSets`: Retrieve change log sets of a specific build.
