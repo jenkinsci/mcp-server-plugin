@@ -54,6 +54,8 @@ public class StatelessMcpTestClient implements Closeable {
     private final JacksonMcpJsonMapper jsonMapper;
     private final AtomicInteger requestId = new AtomicInteger(0);
     private McpSchema.ServerCapabilities serverCapabilities;
+    private McpSchema.InitializeResult initializeResult;
+    private Object rawInitializeResult;
     private final String authorizationHeader;
 
     public StatelessMcpTestClient(JenkinsRule jenkins) throws IOException {
@@ -78,6 +80,8 @@ public class StatelessMcpTestClient implements Closeable {
         McpSchema.InitializeResult initResult =
                 jsonMapper.convertValue(response.result(), McpSchema.InitializeResult.class);
         this.serverCapabilities = initResult.capabilities();
+        this.initializeResult = initResult;
+        this.rawInitializeResult = response.result();
 
         // Send initialized notification
         sendNotification(McpSchema.METHOD_NOTIFICATION_INITIALIZED);
@@ -88,6 +92,21 @@ public class StatelessMcpTestClient implements Closeable {
      */
     public McpSchema.ServerCapabilities getServerCapabilities() {
         return serverCapabilities;
+    }
+
+    /**
+     * Gets the {@code initialize} result returned by the server.
+     */
+    public McpSchema.InitializeResult getInitializeResult() {
+        return initializeResult;
+    }
+
+    /**
+     * Gets the {@code initialize} result as parsed from the JSON body, before mapping to
+     * {@link McpSchema.InitializeResult}, so tests can check which keys the server sent.
+     */
+    public Object getRawInitializeResult() {
+        return rawInitializeResult;
     }
 
     /**
