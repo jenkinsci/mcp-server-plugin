@@ -58,8 +58,8 @@ import reactor.core.publisher.Mono;
  * request through {@link #close(Session)}.
  *
  * <p>The keep-alive replaces the SDK one for this transport. The SDK writes every ping from one thread, so a
- * single write that never returns stops the pings to all sessions. Here a timer only decides what to do, and
- * each ping is written by its own task. A session has at most one ping in flight. When a ping is still being
+ * single write that never returns stops the pings to all sessions. Here a timer only decides what to do; each
+ * ping is written, and each session closed, by its own task. A session has at most one ping in flight. When a ping is still being
  * written after the write timeout, the session is closed and its task is left behind, so a write that never
  * returns holds one pool thread and nothing else. A ping that is written but not answered is only logged,
  * as the SDK does.
@@ -91,6 +91,7 @@ final class SseSessions implements McpServerTransportProvider {
     static final class Session {
         private final McpServerSession session;
         private final AtomicBoolean closed = new AtomicBoolean();
+        private final AtomicBoolean evicting = new AtomicBoolean();
         private volatile Future<?> ping;
         private volatile long pingStartedNanos;
 
@@ -179,12 +180,14 @@ final class SseSessions implements McpServerTransportProvider {
             for (Session session : sessions) {
                 Future<?> ping = session.ping;
                 if (ping != null && !ping.isDone()) {
-                    if (System.nanoTime() - session.pingStartedNanos >= writeTimeout.toNanos()) {
+                    if (System.nanoTime() - session.pingStartedNanos >= writeTimeout.toNanos()
+                            && session.evicting.compareAndSet(false, true)) {
                         log.warn(
                                 "Closing SSE session {}: keep-alive ping not written after {} ms",
                                 session.session.getId(),
                                 writeTimeout.toMillis());
-                        close(session);
+                        // Completing a request whose write is stuck may block too, so not on this thread
+                        executor.execute(() -> close(session));
                     }
                     continue;
                 }

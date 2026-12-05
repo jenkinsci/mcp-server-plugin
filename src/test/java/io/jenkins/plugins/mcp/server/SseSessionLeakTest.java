@@ -87,6 +87,8 @@ class SseSessionLeakTest {
         StuckWriter stuck = new StuckWriter();
         try {
             FakeSseRequest blocked = FakeSseRequest.open(endpoint, stuck);
+            // Completing the stuck request may block as well, until the write returns
+            blocked.async.blockCompleteUntil(stuck.released);
             FakeSseRequest healthy = FakeSseRequest.open(endpoint, new StuckWriter().neverBlock());
             assertThat(sessions(endpoint)).containsKeys(blocked.sessionId(), healthy.sessionId());
 
@@ -94,20 +96,20 @@ class SseSessionLeakTest {
             await().atMost(Duration.ofSeconds(20))
                     .until(() -> !sessions(endpoint).containsKey(blocked.sessionId()));
             assertThat(sessions(endpoint)).containsKey(healthy.sessionId());
-            assertThat(blocked.async.completed).isTrue();
+            assertThat(healthy.async.completed).isFalse();
         } finally {
             stuck.release();
         }
     }
 
     @Test
-    void clientDisconnectRemovesSessionWithoutPing(JenkinsRule jenkins) throws Exception {
+    void asyncErrorRemovesSessionWithoutPing(JenkinsRule jenkins) throws Exception {
         setKeepAliveInterval(0);
         Endpoint endpoint = ExtensionList.lookupSingleton(Endpoint.class);
         FakeSseRequest request = FakeSseRequest.open(endpoint, new StuckWriter().neverBlock());
         assertThat(sessions(endpoint)).containsKey(request.sessionId());
 
-        request.async.clientGone();
+        request.async.fail();
 
         assertThat(sessions(endpoint)).doesNotContainKey(request.sessionId());
         assertThat(request.pings()).isZero();
@@ -220,7 +222,7 @@ class SseSessionLeakTest {
         }
     }
 
-    /** Runs its listeners like a container: on {@link #complete()} and when the client goes away. */
+    /** Runs its listeners like a container: on {@link #complete()} and when the request fails. */
     private static final class FakeAsyncContext {
         final List<AsyncListener> listeners = new CopyOnWriteArrayList<>();
         final AsyncContext proxy = (AsyncContext) Proxy.newProxyInstance(
@@ -238,19 +240,27 @@ class SseSessionLeakTest {
                 });
         volatile boolean started;
         volatile boolean completed;
+        private volatile CountDownLatch completeBlockedUntil = new CountDownLatch(0);
 
-        synchronized void complete() throws IOException {
-            if (completed) {
-                return;
+        void blockCompleteUntil(CountDownLatch latch) {
+            completeBlockedUntil = latch;
+        }
+
+        void complete() throws IOException {
+            awaitUninterruptibly(completeBlockedUntil);
+            synchronized (this) {
+                if (completed) {
+                    return;
+                }
+                completed = true;
             }
-            completed = true;
             for (AsyncListener listener : listeners) {
                 listener.onComplete(new AsyncEvent(proxy));
             }
         }
 
-        /** What the container does when the connection fails: report the error, then complete. */
-        void clientGone() throws IOException {
+        /** What the container does when the request fails: report the error, then complete. */
+        void fail() throws IOException {
             for (AsyncListener listener : listeners) {
                 listener.onError(new AsyncEvent(proxy, new IOException("Connection reset by peer")));
             }
@@ -264,7 +274,7 @@ class SseSessionLeakTest {
      */
     private static final class StuckWriter extends Writer {
         final StringBuffer written = new StringBuffer();
-        private final CountDownLatch released = new CountDownLatch(1);
+        final CountDownLatch released = new CountDownLatch(1);
         private volatile boolean block = true;
 
         StuckWriter neverBlock() {
@@ -283,24 +293,27 @@ class SseSessionLeakTest {
 
         @Override
         public void flush() {
-            if (!block || !written.toString().contains("\"method\":\"ping\"")) {
-                return;
-            }
-            boolean interrupted = false;
-            while (released.getCount() > 0) {
-                try {
-                    released.await();
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
-            }
-            if (interrupted) {
-                Thread.currentThread().interrupt();
+            if (block && written.toString().contains("\"method\":\"ping\"")) {
+                awaitUninterruptibly(released);
             }
         }
 
         @Override
         public void close() {}
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        boolean interrupted = false;
+        while (latch.getCount() > 0) {
+            try {
+                latch.await();
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static Object defaultValue(Class<?> type) {
