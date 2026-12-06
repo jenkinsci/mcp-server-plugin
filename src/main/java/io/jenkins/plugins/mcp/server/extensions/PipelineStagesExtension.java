@@ -207,7 +207,8 @@ public class PipelineStagesExtension implements McpServerExtension {
             if (!(run instanceof FlowExecutionOwner.Executable executable)) {
                 throw new IllegalArgumentException(run.getFullDisplayName() + " is not a Pipeline build");
             }
-            FlowExecution execution = executable.asFlowExecutionOwner().getOrNull();
+            FlowExecutionOwner owner = executable.asFlowExecutionOwner();
+            FlowExecution execution = owner != null ? owner.getOrNull() : null;
             if (execution == null) {
                 throw new IllegalArgumentException(
                         run.getFullDisplayName() + " has no flow graph yet (it has not started, or failed to start)");
@@ -235,8 +236,8 @@ public class PipelineStagesExtension implements McpServerExtension {
             StageStatus status;
             String errorMessage = null;
             String tag = stageStatusTag(start);
-            Throwable error =
-                    end != null && end.getError() != null ? end.getError().getError() : null;
+            ErrorAction errorAction = end != null ? end.getError() : null;
+            Throwable error = errorAction != null ? errorAction.getError() : null;
             if (tag != null && tag.startsWith("SKIPPED")) {
                 status = StageStatus.SKIPPED;
             } else if (end == null && !execution.isComplete()) {
