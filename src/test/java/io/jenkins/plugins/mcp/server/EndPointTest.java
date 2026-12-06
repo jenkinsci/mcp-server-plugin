@@ -76,7 +76,9 @@ public class EndPointTest {
                             "createPipeline",
                             "getSystemLog",
                             "getLogRecorders",
-                            "cancelBuild");
+                            "cancelBuild",
+                            "listArtifacts",
+                            "getArtifactContent");
         }
     }
 
