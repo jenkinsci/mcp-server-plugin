@@ -274,7 +274,7 @@ public class PipelineStagesExtension implements McpServerExtension {
                     errorMessage);
         }
 
-        /** Declarative tags the block that carries the stage's label; older versions tagged the step node above it. */
+        /** The {@code STAGE_STATUS} tag of the labelled block, or else of the node just above it, the stage step's own start. */
         private static String stageStatusTag(BlockStartNode start) {
             String tag = TagsAction.getTagValue(start, STAGE_STATUS_TAG);
             if (tag == null && start.getParents().size() == 1) {
