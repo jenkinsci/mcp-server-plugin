@@ -33,6 +33,7 @@ import hudson.model.Cause;
 import hudson.model.CauseAction;
 import hudson.model.Item;
 import hudson.model.Queue;
+import hudson.model.queue.ScheduleResult;
 import io.jenkins.plugins.mcp.server.McpServerExtension;
 import io.jenkins.plugins.mcp.server.annotation.Tool;
 import io.jenkins.plugins.mcp.server.annotation.ToolParam;
@@ -56,7 +57,7 @@ public class MultibranchExtension implements McpServerExtension {
             description =
                     "Trigger branch indexing / scan for a Multibranch Pipeline or Organization Folder to discover new branches and pull requests. Equivalent to 'Scan Multibranch Pipeline Now' in the Jenkins UI.",
             structuredOutput = true,
-            annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = false))
+            annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = true))
     public ScanMultibranchPipelineResult scanMultibranchPipeline(
             @ToolParam(
                             description =
@@ -75,28 +76,9 @@ public class MultibranchExtension implements McpServerExtension {
                     "Project '" + jobFullName + "' is not a Multibranch Pipeline or Organization Folder.");
         }
 
-        String scanUrl = jenkins.getRootUrl() + folder.getComputation().getUrl();
-
-        if (!folder.isBuildable()) {
-            return new ScanMultibranchPipelineResult(
-                    false,
-                    "Project '" + jobFullName
-                            + "' is not buildable (it may be disabled or has no configured branch sources)",
-                    jobFullName,
-                    scanUrl,
-                    null);
-        }
-
-        var queuedItem = jenkins.getQueue().getItem(folder);
-        if (queuedItem != null) {
-            return new ScanMultibranchPipelineResult(
-                    false, "Branch indexing is already queued", jobFullName, scanUrl, queuedItem.getId());
-        }
-
-        if (folder.getComputation() != null && folder.getComputation().isBuilding()) {
-            return new ScanMultibranchPipelineResult(
-                    false, "Branch indexing is currently in progress", jobFullName, scanUrl, null);
-        }
+        String relativeScanUrl = folder.getComputation().getUrl();
+        String rootUrl = jenkins.getRootUrl();
+        String scanUrl = rootUrl != null && !rootUrl.isEmpty() ? rootUrl + relativeScanUrl : relativeScanUrl;
 
         List<Action> actions = new ArrayList<>();
         String remoteAddr = null;
@@ -110,13 +92,41 @@ public class MultibranchExtension implements McpServerExtension {
             actions.add(new CauseAction(new Cause.UserIdCause()));
         }
 
-        Queue.Item scheduledItem = folder.scheduleBuild2(0, actions.toArray(new Action[0]));
-        if (scheduledItem != null) {
-            return new ScanMultibranchPipelineResult(
-                    true, "Branch indexing scheduled successfully", jobFullName, scanUrl, scheduledItem.getId());
-        }
+        return Queue.callWithLock(() -> {
+            if (!folder.isBuildable()) {
+                return new ScanMultibranchPipelineResult(
+                        false,
+                        "Project '" + jobFullName
+                                + "' is not buildable (it may be disabled or has no configured branch sources)",
+                        jobFullName,
+                        scanUrl,
+                        null);
+            }
 
-        return new ScanMultibranchPipelineResult(
-                false, "Could not schedule branch indexing", jobFullName, scanUrl, null);
+            var queuedItem = jenkins.getQueue().getItem(folder);
+            if (queuedItem != null) {
+                return new ScanMultibranchPipelineResult(
+                        false, "Branch indexing is already queued", jobFullName, scanUrl, queuedItem.getId());
+            }
+
+            if (folder.getComputation().isBuilding()) {
+                return new ScanMultibranchPipelineResult(
+                        false, "Branch indexing is currently in progress", jobFullName, scanUrl, null);
+            }
+
+            ScheduleResult scheduleResult = jenkins.getQueue().schedule2(folder, 0, actions);
+            Queue.Item scheduledItem = scheduleResult.getItem();
+            if (scheduleResult.isCreated() && scheduledItem != null) {
+                return new ScanMultibranchPipelineResult(
+                        true, "Branch indexing scheduled successfully", jobFullName, scanUrl, scheduledItem.getId());
+            }
+            if (scheduledItem != null) {
+                return new ScanMultibranchPipelineResult(
+                        false, "Branch indexing is already queued", jobFullName, scanUrl, scheduledItem.getId());
+            }
+
+            return new ScanMultibranchPipelineResult(
+                    false, "Could not schedule branch indexing", jobFullName, scanUrl, null);
+        });
     }
 }

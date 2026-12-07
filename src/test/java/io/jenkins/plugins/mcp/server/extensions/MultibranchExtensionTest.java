@@ -34,24 +34,45 @@ import com.jayway.jsonpath.DocumentContext;
 import com.jayway.jsonpath.JsonPath;
 import hudson.ExtensionList;
 import hudson.model.Item;
+import hudson.model.Queue;
+import hudson.model.TaskListener;
 import hudson.model.User;
+import hudson.model.queue.CauseOfBlockage;
+import hudson.model.queue.QueueTaskDispatcher;
 import hudson.security.ACL;
 import io.jenkins.plugins.mcp.server.junit.JenkinsMcpClientBuilder;
 import io.jenkins.plugins.mcp.server.junit.McpClientTest;
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.spec.McpSchema;
+import java.io.IOException;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import jenkins.branch.BranchSource;
 import jenkins.model.Jenkins;
+import jenkins.model.JenkinsLocationConfiguration;
+import jenkins.scm.api.SCMHeadEvent;
+import jenkins.scm.api.SCMHeadObserver;
+import jenkins.scm.api.SCMSourceCriteria;
 import jenkins.scm.impl.mock.MockSCMController;
 import jenkins.scm.impl.mock.MockSCMSource;
+import org.awaitility.Awaitility;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
 import org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.MockAuthorizationStrategy;
+import org.jvnet.hudson.test.TestExtension;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.springframework.security.access.AccessDeniedException;
 
@@ -178,6 +199,194 @@ class MultibranchExtensionTest {
                 assertThatThrownBy(() -> extension.scanMultibranchPipeline("perm-mbp"))
                         .isInstanceOf(AccessDeniedException.class);
             }
+        }
+    }
+
+    @McpClientTest
+    void testMcpToolAnnotationsReflectDestructiveHint(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        secure(jenkins);
+
+        try (var client = clientAsBuilder(jenkins, jenkinsMcpClientBuilder)) {
+            var toolsResult = client.listTools();
+            var scanTool = toolsResult.tools().stream()
+                    .filter(tool -> "scanMultibranchPipeline".equals(tool.name()))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(scanTool.annotations().readOnlyHint()).isFalse();
+            assertThat(scanTool.annotations().destructiveHint()).isTrue();
+        }
+    }
+
+    @Test
+    void testScanMultibranchPipelineFallsBackToRelativeUrlWhenRootUrlUnset(JenkinsRule jenkins) throws Exception {
+        var mbp = jenkins.createProject(WorkflowMultiBranchProject.class, "no-root-mbp");
+        setupBranchSource(mbp);
+        secure(jenkins);
+        JenkinsLocationConfiguration.get().setUrl(null);
+        assertThat(jenkins.jenkins.getRootUrl()).isNull();
+
+        try (var ignored = ACL.as2(User.getById(BUILDER_USER, true).impersonate2())) {
+            var extension = ExtensionList.lookupSingleton(MultibranchExtension.class);
+            var result = extension.scanMultibranchPipeline("no-root-mbp");
+            assertThat(result.scheduled()).isTrue();
+            assertThat(result.scanUrl()).isEqualTo(mbp.getComputation().getUrl());
+            assertThat(result.scanUrl()).doesNotStartWith("null");
+        }
+    }
+
+    @Test
+    void testConcurrentScanCallsDeduplicateWhileQueued(JenkinsRule jenkins) throws Exception {
+        var mbp = jenkins.createProject(WorkflowMultiBranchProject.class, "queued-race-mbp");
+        setupBranchSource(mbp);
+        secure(jenkins);
+
+        var dispatcher = ExtensionList.lookupSingleton(HoldInQueueDispatcher.class);
+        var builder = User.getById(BUILDER_USER, true);
+        var extension = ExtensionList.lookupSingleton(MultibranchExtension.class);
+
+        try {
+            var barrier = new CyclicBarrier(2);
+            var executor = Executors.newFixedThreadPool(2);
+            try {
+                Callable<MultibranchExtension.ScanMultibranchPipelineResult> task = () -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    try (var ignored = ACL.as2(builder.impersonate2())) {
+                        return extension.scanMultibranchPipeline("queued-race-mbp");
+                    }
+                };
+                Future<MultibranchExtension.ScanMultibranchPipelineResult> f1 = executor.submit(task);
+                Future<MultibranchExtension.ScanMultibranchPipelineResult> f2 = executor.submit(task);
+                var results = List.of(f1.get(15, TimeUnit.SECONDS), f2.get(15, TimeUnit.SECONDS));
+
+                var scheduledResults = results.stream()
+                        .filter(MultibranchExtension.ScanMultibranchPipelineResult::scheduled)
+                        .toList();
+                var duplicateResults =
+                        results.stream().filter(r -> !r.scheduled()).toList();
+                assertThat(scheduledResults).hasSize(1);
+                assertThat(duplicateResults).hasSize(1);
+
+                Long queueId = scheduledResults.get(0).queueId();
+                assertThat(queueId).isNotNull();
+                assertThat(scheduledResults.get(0).message()).isEqualTo("Branch indexing scheduled successfully");
+                assertThat(duplicateResults.get(0).message()).isEqualTo("Branch indexing is already queued");
+                assertThat(duplicateResults.get(0).queueId()).isEqualTo(queueId);
+                assertThat(jenkins.jenkins.getQueue().getItems(mbp)).hasSize(1);
+            } finally {
+                executor.shutdownNow();
+            }
+        } finally {
+            dispatcher.release();
+            jenkins.jenkins.getQueue().scheduleMaintenance();
+            jenkins.waitUntilNoActivity();
+        }
+    }
+
+    @Test
+    void testConcurrentScanCallsDeduplicateAcrossExecutionStart(JenkinsRule jenkins) throws Exception {
+        var mbp = jenkins.createProject(WorkflowMultiBranchProject.class, "running-race-mbp");
+        BlockingMockSCMSource.reset();
+        MockSCMController c = MockSCMController.create();
+        c.createRepository("repo");
+        c.createBranch("repo", "main");
+        mbp.getSourcesList().add(new BranchSource(new BlockingMockSCMSource(c, "repo")));
+        secure(jenkins);
+
+        var builder = User.getById(BUILDER_USER, true);
+        var extension = ExtensionList.lookupSingleton(MultibranchExtension.class);
+
+        try {
+            var barrier = new CyclicBarrier(2);
+            var executor = Executors.newFixedThreadPool(2);
+            try {
+                Callable<MultibranchExtension.ScanMultibranchPipelineResult> task = () -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    try (var ignored = ACL.as2(builder.impersonate2())) {
+                        return extension.scanMultibranchPipeline("running-race-mbp");
+                    }
+                };
+                Future<MultibranchExtension.ScanMultibranchPipelineResult> f1 = executor.submit(task);
+                Future<MultibranchExtension.ScanMultibranchPipelineResult> f2 = executor.submit(task);
+                var results = List.of(f1.get(15, TimeUnit.SECONDS), f2.get(15, TimeUnit.SECONDS));
+
+                assertThat(BlockingMockSCMSource.scanStarted.await(10, TimeUnit.SECONDS))
+                        .isTrue();
+
+                var scheduledResults = results.stream()
+                        .filter(MultibranchExtension.ScanMultibranchPipelineResult::scheduled)
+                        .toList();
+                var rejectedResults =
+                        results.stream().filter(r -> !r.scheduled()).toList();
+                assertThat(scheduledResults).hasSize(1);
+                assertThat(scheduledResults.get(0).queueId()).isNotNull();
+                assertThat(rejectedResults).hasSize(1);
+                assertThat(rejectedResults.get(0).message())
+                        .isIn("Branch indexing is already queued", "Branch indexing is currently in progress");
+
+                Awaitility.await()
+                        .atMost(10, TimeUnit.SECONDS)
+                        .until(() -> mbp.getComputation().isBuilding());
+                try (var ignored = ACL.as2(builder.impersonate2())) {
+                    var whileBuilding = extension.scanMultibranchPipeline("running-race-mbp");
+                    assertThat(whileBuilding.scheduled()).isFalse();
+                    assertThat(whileBuilding.message()).isEqualTo("Branch indexing is currently in progress");
+                    assertThat(whileBuilding.queueId()).isNull();
+                }
+            } finally {
+                BlockingMockSCMSource.allowFinish.countDown();
+                executor.shutdownNow();
+            }
+            jenkins.waitUntilNoActivity();
+            assertThat(BlockingMockSCMSource.scanCount.get()).isEqualTo(1);
+        } finally {
+            BlockingMockSCMSource.allowFinish.countDown();
+        }
+    }
+
+    @TestExtension("testConcurrentScanCallsDeduplicateWhileQueued")
+    public static class HoldInQueueDispatcher extends QueueTaskDispatcher {
+        private final AtomicBoolean hold = new AtomicBoolean(true);
+
+        void release() {
+            hold.set(false);
+        }
+
+        @Override
+        public CauseOfBlockage canRun(Queue.Item item) {
+            if (hold.get() && item.task instanceof WorkflowMultiBranchProject) {
+                return CauseOfBlockage.fromMessage(
+                        hudson.model.Messages._Queue_init()); // held deterministically for concurrency test
+            }
+            return null;
+        }
+    }
+
+    public static class BlockingMockSCMSource extends MockSCMSource {
+        static volatile CountDownLatch scanStarted = new CountDownLatch(1);
+        static volatile CountDownLatch allowFinish = new CountDownLatch(1);
+        static final AtomicInteger scanCount = new AtomicInteger();
+
+        static void reset() {
+            scanStarted = new CountDownLatch(1);
+            allowFinish = new CountDownLatch(1);
+            scanCount.set(0);
+        }
+
+        public BlockingMockSCMSource(MockSCMController controller, String repository) {
+            super(controller, repository);
+        }
+
+        @Override
+        protected void retrieve(
+                SCMSourceCriteria criteria, SCMHeadObserver observer, SCMHeadEvent<?> event, TaskListener listener)
+                throws IOException, InterruptedException {
+            scanCount.incrementAndGet();
+            scanStarted.countDown();
+            if (!allowFinish.await(15, TimeUnit.SECONDS)) {
+                throw new AssertionError("Timed out waiting for allowFinish latch");
+            }
+            super.retrieve(criteria, observer, event, listener);
         }
     }
 
