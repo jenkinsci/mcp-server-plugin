@@ -43,11 +43,15 @@ import io.jenkins.plugins.mcp.server.annotation.ToolParam;
 import io.jenkins.plugins.mcp.server.extensions.scm.GitScmUtil;
 import jakarta.annotation.Nullable;
 import java.net.URISyntaxException;
+import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import jenkins.branch.Branch;
+import jenkins.branch.BranchProjectFactory;
+import jenkins.branch.MultiBranchProject;
 import jenkins.model.Jenkins;
 import jenkins.scm.RunWithSCM;
 import jenkins.triggers.SCMTriggerItem;
@@ -183,7 +187,7 @@ public class JobScmExtension implements McpServerExtension {
             return false;
         }
 
-        for (SCM scm : scmTriggerItem.getSCMs()) {
+        for (SCM scm : scmsToMatch(project, scmTriggerItem)) {
             if (scm instanceof GitSCM) {
                 if (matchesGitSCM(project, (GitSCM) scm, uri, branch)) {
                     if (LOGGER.isLoggable(Level.FINE)) {
@@ -201,6 +205,27 @@ public class JobScmExtension implements McpServerExtension {
         }
 
         return false;
+    }
+
+    /**
+     * Returns the SCMs to compare for a job.
+     *
+     * <p>For a branch job of a multibranch project, this is the SCM of the branch, which is kept in the job
+     * configuration. {@link SCMTriggerItem#getSCMs()} would load the last build of the job instead. Doing that
+     * for every branch and merge request job makes the search slow on a controller with many of them.
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static Collection<? extends SCM> scmsToMatch(Job<?, ?> project, SCMTriggerItem scmTriggerItem) {
+        if (project.getParent() instanceof MultiBranchProject multiBranchProject) {
+            BranchProjectFactory factory = multiBranchProject.getProjectFactory();
+            if (factory.isProject(project)) {
+                Branch branch = factory.getBranch(project);
+                if (branch != null && branch.getScm() != null) {
+                    return List.of(branch.getScm());
+                }
+            }
+        }
+        return scmTriggerItem.getSCMs();
     }
 
     private boolean matchesGitSCM(Item project, GitSCM git, URIish uri, String branch) {

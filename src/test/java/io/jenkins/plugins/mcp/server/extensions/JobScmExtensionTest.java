@@ -41,10 +41,17 @@ import io.modelcontextprotocol.spec.McpSchema;
 import java.io.File;
 import java.util.List;
 import java.util.Map;
+import jenkins.branch.BranchProperty;
+import jenkins.branch.BranchSource;
+import jenkins.branch.DefaultBranchPropertyStrategy;
+import jenkins.branch.NoTriggerBranchProperty;
+import jenkins.plugins.git.GitSCMSource;
 import jenkins.plugins.git.GitSampleRepoRule;
 import jenkins.plugins.git.junit.jupiter.GitSampleRepoExtension;
+import jenkins.plugins.git.traits.BranchDiscoveryTrait;
 import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
+import org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
@@ -224,6 +231,52 @@ public class JobScmExtensionTest {
                 assertThat(jobsListContent).contains("git-scm-test-job-1a");
                 assertThat(jobsListContent).contains("git-scm-test-job-1b");
                 assertThat(jobsListContent).doesNotContain("git-scm-test-job-2");
+            });
+        }
+    }
+
+    @McpClientTest
+    void testFindJobsWithScmUrlMultibranchUsesBranchScm(
+            JenkinsRule jenkins, GitSampleRepoRule gitRepo, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
+            throws Exception {
+        gitRepo.init();
+        gitRepo.write("Jenkinsfile", "echo 'hello'");
+        gitRepo.git("add", "Jenkinsfile");
+        gitRepo.git("commit", "--message=initial commit");
+        String repoRoot = gitRepo.getRoot().getAbsolutePath().replace(File.separator, "/");
+
+        // Index the branches without building them: the branch job has no build to read SCMs from.
+        GitSCMSource scmSource = new GitSCMSource(repoRoot);
+        scmSource.setTraits(List.of(new BranchDiscoveryTrait()));
+        BranchSource branchSource = new BranchSource(scmSource);
+        branchSource.setStrategy(
+                new DefaultBranchPropertyStrategy(new BranchProperty[] {new NoTriggerBranchProperty()}));
+        WorkflowMultiBranchProject multibranch = jenkins.createProject(WorkflowMultiBranchProject.class, "multibranch");
+        multibranch.getSourcesList().add(branchSource);
+        multibranch.scheduleBuild2(0).getFuture().get();
+        jenkins.waitUntilNoActivity();
+
+        WorkflowJob branchJob = multibranch.getItem("master");
+        assertThat(branchJob).isNotNull();
+        assertThat(branchJob.getLastBuild()).isNull();
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            var matching = client.callTool(new McpSchema.CallToolRequest(
+                    "findJobsWithScmUrl", Map.of("scmUrl", "file://" + repoRoot, "branch", "master")));
+            assertThat(matching.isError())
+                    .as("Expected successful message. Content:", matching.content())
+                    .isFalse();
+            assertThat(matching.content()).first().isInstanceOfSatisfying(McpSchema.TextContent.class, text -> {
+                assertThat(text.text()).contains("multibranch/master");
+            });
+
+            var otherRepo = client.callTool(new McpSchema.CallToolRequest(
+                    "findJobsWithScmUrl", Map.of("scmUrl", "git@github.com:example/other.git")));
+            assertThat(otherRepo.isError())
+                    .as("Expected successful message. Content:", otherRepo.content())
+                    .isFalse();
+            assertThat(otherRepo.content()).first().isInstanceOfSatisfying(McpSchema.TextContent.class, text -> {
+                assertThat(text.text()).doesNotContain("multibranch/master");
             });
         }
     }
