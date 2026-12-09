@@ -243,6 +243,14 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             SystemProperties.getBoolean(Endpoint.class.getName() + ".allowUnauthenticatedMcp", false);
 
     /**
+     * Whether to expose only read-only MCP tools (tools whose {@code readOnlyHint} annotation is {@code true}).
+     * Default is {@code false}. Set {@code io.jenkins.plugins.mcp.server.Endpoint.readOnly=true} to disable
+     * all non-read-only tools across SSE, Streamable HTTP, and Stateless transports.
+     */
+    @SuppressFBWarnings(value = "MS_SHOULD_BE_FINAL", justification = "Accessible via System Groovy Scripts")
+    public static boolean READ_ONLY = SystemProperties.getBoolean(Endpoint.class.getName() + ".readOnly", false);
+
+    /**
      * JSON object mapper for serialization/deserialization
      */
     private final JsonMapper objectMapper = new JsonMapper();
@@ -364,6 +372,9 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             var extensions = McpServerExtension.all();
 
             var resolvedTools = resolveTools(extensions.getComponents());
+            if (READ_ONLY) {
+                resolvedTools = filterReadOnlyTools(resolvedTools);
+            }
             this.toolPermissions = buildToolPermissions(resolvedTools);
 
             var prompts = extensions.stream()
@@ -458,6 +469,29 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         List<ToolCandidate> winners = new ArrayList<>(byName.size());
         byName.forEach((name, group) -> winners.add(selectToolWinner(name, group)));
         return winners;
+    }
+
+    static boolean isReadOnlyTool(ToolCandidate candidate) {
+        if (candidate.method() != null) {
+            Tool tool = candidate.method().getAnnotation(Tool.class);
+            return tool != null && tool.annotations().readOnlyHint();
+        }
+        if (candidate.spec() != null && candidate.spec().tool() != null) {
+            McpSchema.ToolAnnotations annotations = candidate.spec().tool().annotations();
+            return annotations != null && Boolean.TRUE.equals(annotations.readOnlyHint());
+        }
+        return false;
+    }
+
+    static List<ToolCandidate> filterReadOnlyTools(List<ToolCandidate> resolvedTools) {
+        List<ToolCandidate> readOnlyTools =
+                resolvedTools.stream().filter(Endpoint::isReadOnlyTool).toList();
+        int excludedCount = resolvedTools.size() - readOnlyTools.size();
+        log.info(
+                "MCP server read-only mode enabled: exposing {} read-only tools, excluding {} non-read-only tools",
+                readOnlyTools.size(),
+                excludedCount);
+        return readOnlyTools;
     }
 
     /**
