@@ -244,11 +244,11 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
 
     /**
      * Optional custom MCP server name returned in {@code serverInfo}.
-     * Can be set via {@code io.jenkins.plugins.mcp.server.Endpoint.serverName} or updated via script console.
-     * When unset or blank, falls back to the plugin display name.
+     * Can be set via {@code io.jenkins.plugins.mcp.server.Endpoint.serverName} or updated before the first
+     * MCP request initializes the transports. When unset or blank, falls back to the plugin display name.
      */
     @SuppressFBWarnings(value = "MS_SHOULD_BE_FINAL", justification = "Accessible via System Groovy Scripts")
-    public static String SERVER_NAME;
+    public static String SERVER_NAME = SystemProperties.getString(Endpoint.class.getName() + ".serverName");
 
     /**
      * JSON object mapper for serialization/deserialization

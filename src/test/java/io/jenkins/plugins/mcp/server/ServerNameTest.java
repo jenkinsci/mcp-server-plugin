@@ -4,9 +4,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.jenkins.plugins.mcp.server.junit.JenkinsMcpClientBuilder;
 import io.jenkins.plugins.mcp.server.junit.McpClientTest;
+import io.jenkins.plugins.mcp.server.junit.StatelessMcpTestClient;
 import io.jenkins.plugins.mcp.server.junit.TestCrumbIssuerMcpExtension;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
@@ -16,28 +18,26 @@ import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 public class ServerNameTest {
 
     @McpClientTest
+    @ClearSystemProperty(key = "io.jenkins.plugins.mcp.server.Endpoint.serverName")
     void testDefaultServerName(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) {
-        String previous = System.clearProperty("io.jenkins.plugins.mcp.server.Endpoint.serverName");
         try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
             assertThat(client.getServerInfo().name()).isEqualTo("Jenkins MCP Server Plugin");
-        } finally {
-            if (previous != null) {
-                System.setProperty("io.jenkins.plugins.mcp.server.Endpoint.serverName", previous);
-            }
         }
     }
 
     @McpClientTest
+    @SetSystemProperty(key = "io.jenkins.plugins.mcp.server.Endpoint.serverName", value = "Jenkins Production")
     void testCustomServerName(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) {
-        String previous = System.setProperty("io.jenkins.plugins.mcp.server.Endpoint.serverName", "Jenkins Production");
         try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
             assertThat(client.getServerInfo().name()).isEqualTo("Jenkins Production");
-        } finally {
-            if (previous == null) {
-                System.clearProperty("io.jenkins.plugins.mcp.server.Endpoint.serverName");
-            } else {
-                System.setProperty("io.jenkins.plugins.mcp.server.Endpoint.serverName", previous);
-            }
+        }
+    }
+
+    @Test
+    @SetSystemProperty(key = "io.jenkins.plugins.mcp.server.Endpoint.serverName", value = "Jenkins Stateless")
+    void testCustomServerNameOnStatelessTransport(JenkinsRule jenkins) throws Exception {
+        try (var client = new StatelessMcpTestClient(jenkins)) {
+            assertThat(client.getServerInfo().name()).isEqualTo("Jenkins Stateless");
         }
     }
 
@@ -54,6 +54,7 @@ public class ServerNameTest {
     }
 
     @Test
+    @SetSystemProperty(key = "io.jenkins.plugins.mcp.server.Endpoint.serverName", value = "System Property Jenkins")
     void testStaticFieldOverridesSystemProperty() {
         String previous = Endpoint.SERVER_NAME;
         try {
