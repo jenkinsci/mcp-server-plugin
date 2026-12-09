@@ -38,6 +38,7 @@ import io.jenkins.plugins.mcp.server.annotation.Tool;
 import io.jenkins.plugins.mcp.server.authz.PermissionFilteringServerTransportProvider;
 import io.jenkins.plugins.mcp.server.authz.PermissionFilteringStatelessTransport;
 import io.jenkins.plugins.mcp.server.authz.ToolListFilteringHttpServletResponse;
+import io.jenkins.plugins.mcp.server.tool.LenientJsonSchemaValidator;
 import io.jenkins.plugins.mcp.server.tool.McpToolWrapper;
 import io.jenkins.plugins.mcp.server.tool.ToolPermissions;
 import io.modelcontextprotocol.common.McpTransportContext;
@@ -594,7 +595,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                         httpServletSseServerTransportProvider, toolPermissions))
                 .serverInfo(pluginName, pluginVersion)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper))
+                .jsonSchemaValidator(new LenientJsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper)))
                 .capabilities(serverCapabilities)
                 .tools(allTools)
                 .prompts(prompts)
@@ -612,7 +613,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         io.modelcontextprotocol.server.McpServer.sync(httpServletStreamableServerTransportProvider)
                 .serverInfo(pluginName, pluginVersion)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper))
+                .jsonSchemaValidator(new LenientJsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper)))
                 .capabilities(serverCapabilities)
                 .tools(allTools)
                 .prompts(prompts)
@@ -648,7 +649,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         McpServer.sync(new PermissionFilteringStatelessTransport(httpServletStatelessServerTransport, toolPermissions))
                 .serverInfo(pluginName, pluginVersion)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper))
+                .jsonSchemaValidator(new LenientJsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper)))
                 .capabilities(serverCapabilities)
                 .tools(statelessTools)
                 .prompts(statelessPrompts)
