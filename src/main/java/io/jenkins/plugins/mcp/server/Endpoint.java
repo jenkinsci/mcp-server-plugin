@@ -243,6 +243,14 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             SystemProperties.getBoolean(Endpoint.class.getName() + ".allowUnauthenticatedMcp", false);
 
     /**
+     * Optional custom MCP server name returned in {@code serverInfo}.
+     * Can be set via {@code io.jenkins.plugins.mcp.server.Endpoint.serverName} or updated before the first
+     * MCP request initializes the transports. When unset or blank, falls back to the plugin display name.
+     */
+    @SuppressFBWarnings(value = "MS_SHOULD_BE_FINAL", justification = "Accessible via System Groovy Scripts")
+    public static String SERVER_NAME = SystemProperties.getString(Endpoint.class.getName() + ".serverName");
+
+    /**
      * JSON object mapper for serialization/deserialization
      */
     private final JsonMapper objectMapper = new JsonMapper();
@@ -292,6 +300,14 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         return httpServletRequest
                 .getRequestURI()
                 .substring(httpServletRequest.getContextPath().length());
+    }
+
+    static String resolveServerName(String defaultName) {
+        String configured = SERVER_NAME;
+        if (StringUtils.isBlank(configured)) {
+            configured = SystemProperties.getString(Endpoint.class.getName() + ".serverName");
+        }
+        return StringUtils.isNotBlank(configured) ? configured.trim() : defaultName;
     }
 
     /**
@@ -355,6 +371,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 pluginName = "Jenkins " + wrapper.getDisplayName();
                 pluginVersion = wrapper.getVersion();
             }
+            String serverName = resolveServerName(pluginName);
 
             McpSchema.ServerCapabilities serverCapabilities = McpSchema.ServerCapabilities.builder()
                     .tools(true)
@@ -383,12 +400,12 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             // Initialize session-based transports if SSE or Streamable enabled
             if (!DISABLE_MCP_SSE || !DISABLE_MCP_STREAMABLE) {
                 initSessionBased(
-                        serverCapabilities, resolvedTools, prompts, resources, rootUrl, pluginName, pluginVersion);
+                        serverCapabilities, resolvedTools, prompts, resources, rootUrl, serverName, pluginVersion);
             }
 
             // Initialize stateless transport if enabled
             if (!DISABLE_MCP_STATELESS) {
-                initStateless(serverCapabilities, resolvedTools, prompts, resources, pluginName, pluginVersion);
+                initStateless(serverCapabilities, resolvedTools, prompts, resources, serverName, pluginVersion);
             }
 
             // Publish only after every transport exists. An earlier write would let a concurrent
