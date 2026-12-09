@@ -681,7 +681,11 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .tool(spec.tool())
                 .callHandler((exchange, request) -> McpToolWrapper.callWithCapturedAuth(
                         exchange == null ? null : exchange.transportContext(),
-                        () -> spec.callHandler().apply(exchange, request)))
+                        () -> spec.callHandler()
+                                .apply(
+                                        exchange,
+                                        LenientJsonSchemaValidator.coerceArguments(
+                                                spec.tool().inputSchema(), request))))
                 .build();
     }
 
@@ -695,7 +699,13 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         return McpStatelessServerFeatures.SyncToolSpecification.builder()
                 .tool(sessionTool.tool())
                 .callHandler((context, request) -> McpToolWrapper.callWithCapturedAuth(
-                        context, () -> sessionTool.callHandler().apply(null, request)))
+                        context,
+                        () -> sessionTool
+                                .callHandler()
+                                .apply(
+                                        null,
+                                        LenientJsonSchemaValidator.coerceArguments(
+                                                sessionTool.tool().inputSchema(), request))))
                 .build();
     }
 

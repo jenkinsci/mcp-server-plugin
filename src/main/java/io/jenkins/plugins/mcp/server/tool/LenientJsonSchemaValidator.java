@@ -27,6 +27,7 @@
 package io.jenkins.plugins.mcp.server.tool;
 
 import io.modelcontextprotocol.json.schema.JsonSchemaValidator;
+import io.modelcontextprotocol.spec.McpSchema;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -35,9 +36,10 @@ import java.util.Map;
  * boolean, {@code "3"} for an integer. Small models send those all the time, and the strict check refused the whole
  * call, so the model got no data back at all.
  *
- * <p>Only the copy that gets validated is converted. The tool still receives the original strings, and
- * {@link McpToolWrapper} reads them with Jackson, which accepts exactly these forms. Anything else, like
- * {@code "maybe"} for a boolean, is still refused.
+ * <p>Only the copy that gets validated is converted. Annotation tools still receive the original strings, and
+ * {@link McpToolWrapper} reads them with Jackson, which accepts exactly these forms. Programmatic tools have no such
+ * step, so they get their arguments converted through {@link #coerceArguments}. Anything else, like {@code "maybe"}
+ * for a boolean, is still refused.
  *
  * <p>The SDK uses the same validator for tool output. That is harmless here: output comes from typed Java fields, so it
  * never holds a boolean as a string.
@@ -60,6 +62,20 @@ public final class LenientJsonSchemaValidator implements JsonSchemaValidator {
         return delegate.validateSchema(schema);
     }
 
+    /**
+     * Converts the arguments of a call the same way the validator does, so a programmatic tool gets a real boolean
+     * or number instead of the string that passed validation.
+     */
+    @SuppressWarnings("unchecked")
+    public static McpSchema.CallToolRequest coerceArguments(
+            Map<String, Object> schema, McpSchema.CallToolRequest request) {
+        if (schema == null || request.arguments() == null) {
+            return request;
+        }
+        return new McpSchema.CallToolRequest(
+                request.name(), (Map<String, Object>) coerce(schema, request.arguments()), request.meta());
+    }
+
     // shortcut: top-level arguments only, which is where every tool puts its scalars today. Recurse if a tool grows
     // nested ones.
     static Object coerce(Map<String, Object> schema, Object content) {
@@ -80,7 +96,9 @@ public final class LenientJsonSchemaValidator implements JsonSchemaValidator {
         }
         if ("integer".equals(type)) {
             try {
-                return Long.valueOf(text);
+                // same types Jackson gives a real JSON number: Integer when it fits, Long otherwise
+                long number = Long.parseLong(text);
+                return number == (int) number ? (Object) (int) number : number;
             } catch (NumberFormatException notAnInteger) {
                 return text;
             }
