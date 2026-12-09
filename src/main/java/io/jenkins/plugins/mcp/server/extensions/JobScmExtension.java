@@ -97,6 +97,7 @@ public class JobScmExtension implements McpServerExtension {
                             required = false)
                     Integer buildNumber) {
         return getBuildByNumberOrLast(jobFullName, buildNumber)
+                .filter(build -> build.getParent().hasPermission(Item.EXTENDED_READ))
                 .map(build -> {
                     if (isGitPluginInstalled()) {
                         return List.of(GitScmUtil.extractGitScmInfo(build));

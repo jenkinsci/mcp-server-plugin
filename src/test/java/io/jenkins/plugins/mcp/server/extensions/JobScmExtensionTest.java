@@ -32,21 +32,27 @@ import com.jayway.jsonpath.Configuration;
 import com.jayway.jsonpath.DocumentContext;
 import com.jayway.jsonpath.JsonPath;
 import hudson.model.FreeStyleProject;
+import hudson.model.Item;
 import hudson.model.Result;
 import hudson.plugins.git.GitSCM;
 import io.jenkins.plugins.mcp.server.junit.JenkinsMcpClientBuilder;
 import io.jenkins.plugins.mcp.server.junit.McpClientTest;
 import io.jenkins.plugins.mcp.server.junit.TestCrumbIssuerMcpExtension;
+import io.modelcontextprotocol.client.transport.customizer.McpSyncHttpClientRequestCustomizer;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import jenkins.model.Jenkins;
 import jenkins.plugins.git.GitSampleRepoRule;
 import jenkins.plugins.git.junit.jupiter.GitSampleRepoExtension;
 import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.MockAuthorizationStrategy;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 
 @ExtendWith({GitSampleRepoExtension.class, TestCrumbIssuerMcpExtension.class})
@@ -268,5 +274,75 @@ public class JobScmExtensionTest {
                         .containsExactly(Result.SUCCESS.toString());
             });
         }
+    }
+
+    @McpClientTest
+    void testGetBuildScm_deniedWithoutExtendedRead(
+            JenkinsRule jenkins, GitSampleRepoRule gitRepo, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
+            throws Exception {
+        var result = callGetBuildScmAsReader(jenkins, gitRepo, jenkinsMcpClientBuilder, "scm-secured");
+        assertThat(result.responseText()).doesNotContain(result.repoRoot());
+    }
+
+    @McpClientTest
+    void testGetBuildScm_allowedWithExtendedRead(
+            JenkinsRule jenkins, GitSampleRepoRule gitRepo, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
+            throws Exception {
+        var result =
+                callGetBuildScmAsReader(jenkins, gitRepo, jenkinsMcpClientBuilder, "scm-extread", Item.EXTENDED_READ);
+        assertThat(result.responseText()).contains(result.repoRoot());
+    }
+
+    private record BuildScmResult(String repoRoot, String responseText) {}
+
+    private BuildScmResult callGetBuildScmAsReader(
+            JenkinsRule jenkins,
+            GitSampleRepoRule gitRepo,
+            JenkinsMcpClientBuilder jenkinsMcpClientBuilder,
+            String projectName,
+            hudson.security.Permission... extraPermissions)
+            throws Exception {
+        gitRepo.init();
+        gitRepo.write("file", "content");
+        gitRepo.git("add", "file");
+        gitRepo.git("commit", "--message=initial commit");
+
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, projectName);
+        String repoRoot = gitRepo.getRoot().getAbsolutePath().replace(File.separator, "/");
+        project.setDefinition(new CpsFlowDefinition("node { git '" + repoRoot + "' }", true));
+        jenkins.buildAndAssertSuccess(project);
+
+        jenkins.jenkins.setSecurityRealm(jenkins.createDummySecurityRealm());
+        var strategy = new MockAuthorizationStrategy()
+                .grant(Jenkins.READ)
+                .everywhere()
+                .to("reader")
+                .grant(Item.READ)
+                .everywhere()
+                .to("reader");
+        if (extraPermissions.length > 0) {
+            strategy.grant(extraPermissions).everywhere().to("reader");
+        }
+        jenkins.jenkins.setAuthorizationStrategy(strategy);
+
+        try (var client = jenkinsMcpClientBuilder
+                .jenkins(jenkins)
+                .requestCustomizer(authAsReader())
+                .build()) {
+            McpSchema.CallToolRequest request = new McpSchema.CallToolRequest(
+                    "getBuildScm", Map.of("jobFullName", project.getFullName(), "buildNumber", 1));
+            var response = client.callTool(request);
+
+            assertThat(response.isError()).isFalse();
+            var textContent = (McpSchema.TextContent) response.content().get(0);
+            return new BuildScmResult(repoRoot, textContent.text());
+        }
+    }
+
+    private static McpSyncHttpClientRequestCustomizer authAsReader() {
+        return (builder, method, endpoint, body, context) -> {
+            String encodedAuth = Base64.getEncoder().encodeToString("reader:reader".getBytes(StandardCharsets.UTF_8));
+            builder.setHeader("Authorization", "Basic " + encodedAuth);
+        };
     }
 }
