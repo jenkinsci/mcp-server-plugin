@@ -2,7 +2,7 @@
  *
  * The MIT License
  *
- * Copyright (c) 2025, Gong Yi.
+ * Copyright (c) 2026, Jenkins MCP Server Plugin contributors.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -31,8 +31,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.jenkins.plugins.mcp.server.junit.JenkinsMcpClientBuilder;
 import io.jenkins.plugins.mcp.server.junit.McpClientTest;
+import io.jenkins.plugins.mcp.server.junit.StatelessMcpTestClient;
 import io.jenkins.plugins.mcp.server.junit.TestCrumbIssuerMcpExtension;
 import io.modelcontextprotocol.server.McpServerFeatures;
+import io.modelcontextprotocol.spec.McpError;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.util.List;
 import java.util.Map;
@@ -74,13 +76,42 @@ public class ReadOnlyModeTest {
     }
 
     @McpClientTest
-    void testReadOnlyModeRejectsNonReadOnlyToolCall(
-            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) {
+    void testReadOnlyModeAllowsReadOnlyAndRejectsMutatingToolCall(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        jenkins.createFreeStyleProject("demo-job");
         boolean previous = Endpoint.READ_ONLY;
         Endpoint.READ_ONLY = true;
         try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
-            var request = new McpSchema.CallToolRequest("triggerBuild", Map.of("jobFullName", "some-job"));
-            assertThatThrownBy(() -> client.callTool(request)).isInstanceOf(Exception.class);
+            var readResult = client.callTool(new McpSchema.CallToolRequest("whoAmI", Map.of()));
+            assertThat(readResult.isError()).isFalse();
+
+            var writeRequest = new McpSchema.CallToolRequest("triggerBuild", Map.of("jobFullName", "demo-job"));
+            assertThatThrownBy(() -> client.callTool(writeRequest))
+                    .isInstanceOf(McpError.class)
+                    .hasMessageContaining("Unknown tool");
+        } finally {
+            Endpoint.READ_ONLY = previous;
+        }
+    }
+
+    @Test
+    void testReadOnlyModeOnStatelessTransport(JenkinsRule jenkins) throws Exception {
+        boolean previous = Endpoint.READ_ONLY;
+        Endpoint.READ_ONLY = true;
+        try (var client = new StatelessMcpTestClient(jenkins)) {
+            var tools = client.listTools().tools();
+            assertThat(tools).isNotEmpty();
+            assertThat(tools).allSatisfy(tool -> {
+                assertThat(tool.annotations()).isNotNull();
+                assertThat(tool.annotations().readOnlyHint()).isTrue();
+            });
+            assertThat(tools)
+                    .extracting(McpSchema.Tool::name)
+                    .contains("whoAmI", "getJobs")
+                    .doesNotContain("triggerBuild", "cancelBuild", "createPipeline");
+
+            var readResult = client.callTool("whoAmI", Map.of());
+            assertThat(readResult.isError()).isFalse();
         } finally {
             Endpoint.READ_ONLY = previous;
         }
