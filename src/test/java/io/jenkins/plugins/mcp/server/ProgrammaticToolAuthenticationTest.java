@@ -141,7 +141,8 @@ class ProgrammaticToolAuthenticationTest {
                         Map.of(
                                 "count", Map.of("type", "integer"),
                                 "big", Map.of("type", "integer"),
-                                "flag", Map.of("type", "boolean")),
+                                "flag", Map.of("type", "boolean"),
+                                "off", Map.of("type", "boolean")),
                         List.of(),
                         null,
                         null,
@@ -154,9 +155,9 @@ class ProgrammaticToolAuthenticationTest {
                     return McpSchema.CallToolResult.builder().build();
                 })
                 .build();
-        var request =
-                new McpSchema.CallToolRequest("typedArgs", Map.of("count", "3", "big", "3000000000", "flag", "true"));
-        Map<String, Object> expected = Map.of("count", 3, "big", 3_000_000_000L, "flag", true);
+        var request = new McpSchema.CallToolRequest(
+                "typedArgs", Map.of("count", "3", "big", "3000000000", "flag", "true", "off", "false"));
+        Map<String, Object> expected = Map.of("count", 3, "big", 3_000_000_000L, "flag", true, "off", false);
 
         Endpoint.secureSyncTool(spec).callHandler().apply(null, request);
         assertThat(received.get()).isEqualTo(expected);

@@ -28,8 +28,12 @@ package io.jenkins.plugins.mcp.server.tool;
 
 import io.modelcontextprotocol.json.schema.JsonSchemaValidator;
 import io.modelcontextprotocol.spec.McpSchema;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Lets a tool call through when an argument is a string the declared type can be read from: {@code "true"} for a
@@ -41,20 +45,24 @@ import java.util.Map;
  * step, so they get their arguments converted through {@link #coerceArguments}. Anything else, like {@code "maybe"}
  * for a boolean, is still refused.
  *
- * <p>The SDK uses the same validator for tool output. That is harmless here: output comes from typed Java fields, so it
- * never holds a boolean as a string.
+ * <p>The SDK runs this validator on tool output too. Only the input schemas of the tools given to the constructor are
+ * relaxed, so a tool returning {@code "3"} where its output schema says integer is still refused.
  */
 public final class LenientJsonSchemaValidator implements JsonSchemaValidator {
 
     private final JsonSchemaValidator delegate;
 
-    public LenientJsonSchemaValidator(JsonSchemaValidator delegate) {
+    // by identity: the SDK passes the tool's own inputSchema map, and an output schema can look the same
+    private final Set<Map<String, Object>> inputSchemas = Collections.newSetFromMap(new IdentityHashMap<>());
+
+    public LenientJsonSchemaValidator(JsonSchemaValidator delegate, List<McpSchema.Tool> tools) {
         this.delegate = delegate;
+        tools.forEach(tool -> inputSchemas.add(tool.inputSchema()));
     }
 
     @Override
     public ValidationResponse validate(Map<String, Object> schema, Object content) {
-        return delegate.validate(schema, coerce(schema, content));
+        return delegate.validate(schema, inputSchemas.contains(schema) ? coerce(schema, content) : content);
     }
 
     @Override

@@ -361,7 +361,7 @@ public class BuildLogExtensionTest {
             params.put("pattern", "Error \\d+");
             params.put("useRegex", "true");
             params.put("ignoreCase", "false");
-            params.put("maxMatches", "5");
+            params.put("maxMatches", "1");
             var response = client.callTool(new McpSchema.CallToolRequest("searchBuildLog", params));
 
             assertThat(response.isError())
@@ -372,7 +372,9 @@ public class BuildLogExtensionTest {
                         .parse(text.text())
                         .read("$.result", Map.class);
                 assertThat((Boolean) result.get("useRegex")).isTrue();
-                assertThat((Integer) result.get("matchCount")).isEqualTo(2);
+                assertThat((Boolean) result.get("ignoreCase")).isFalse();
+                // two lines match, so getting one back shows maxMatches was applied
+                assertThat((Integer) result.get("matchCount")).isEqualTo(1);
             });
         }
     }

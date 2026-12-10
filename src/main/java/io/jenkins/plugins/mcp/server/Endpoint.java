@@ -581,6 +581,11 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                         ? candidate.newWrapper(objectMapper).asSyncToolSpecification()
                         : secureSyncTool(candidate.spec()))
                 .toList();
+        var sessionValidator = new LenientJsonSchemaValidator(
+                new DefaultJsonSchemaValidator(objectMapper),
+                allTools.stream()
+                        .map(McpServerFeatures.SyncToolSpecification::tool)
+                        .toList());
 
         httpServletSseServerTransportProvider = HttpServletSseServerTransportProvider.builder()
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
@@ -595,7 +600,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                         httpServletSseServerTransportProvider, toolPermissions))
                 .serverInfo(pluginName, pluginVersion)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new LenientJsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper)))
+                .jsonSchemaValidator(sessionValidator)
                 .capabilities(serverCapabilities)
                 .tools(allTools)
                 .prompts(prompts)
@@ -613,7 +618,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         io.modelcontextprotocol.server.McpServer.sync(httpServletStreamableServerTransportProvider)
                 .serverInfo(pluginName, pluginVersion)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new LenientJsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper)))
+                .jsonSchemaValidator(sessionValidator)
                 .capabilities(serverCapabilities)
                 .tools(allTools)
                 .prompts(prompts)
@@ -637,6 +642,11 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
 
         // Convert resolved tool specs to stateless tool specs
         var statelessTools = convertToStatelessTools(resolvedTools);
+        var statelessValidator = new LenientJsonSchemaValidator(
+                new DefaultJsonSchemaValidator(objectMapper),
+                statelessTools.stream()
+                        .map(McpStatelessServerFeatures.SyncToolSpecification::tool)
+                        .toList());
         var statelessPrompts = convertToStatelessPrompts(prompts);
         var statelessResources = convertToStatelessResources(resources);
 
@@ -649,7 +659,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         McpServer.sync(new PermissionFilteringStatelessTransport(httpServletStatelessServerTransport, toolPermissions))
                 .serverInfo(pluginName, pluginVersion)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new LenientJsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper)))
+                .jsonSchemaValidator(statelessValidator)
                 .capabilities(serverCapabilities)
                 .tools(statelessTools)
                 .prompts(statelessPrompts)
