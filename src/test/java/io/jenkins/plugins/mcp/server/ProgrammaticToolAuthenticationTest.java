@@ -162,6 +162,7 @@ class ProgrammaticToolAuthenticationTest {
         Endpoint.secureSyncTool(spec).callHandler().apply(null, request);
         assertThat(received.get()).isEqualTo(expected);
 
+        received.set(null);
         Endpoint.secureStatelessTool(spec).callHandler().apply(McpTransportContext.EMPTY, request);
         assertThat(received.get()).isEqualTo(expected);
     }
