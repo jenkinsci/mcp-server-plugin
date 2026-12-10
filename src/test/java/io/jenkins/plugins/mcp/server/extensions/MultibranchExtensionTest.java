@@ -108,6 +108,9 @@ class MultibranchExtensionTest {
                 assertThat(contentMap.get("queueId")).isNotNull();
             });
         }
+
+        // let the queued indexing finish, or Windows can't delete its open indexing.log at teardown
+        jenkins.waitUntilNoActivity();
     }
 
     @McpClientTest
@@ -135,6 +138,9 @@ class MultibranchExtensionTest {
                 assertThat(contentMap.get("scanUrl").toString()).contains("nested-mbp");
             });
         }
+
+        // let the queued indexing finish, or Windows can't delete its open indexing.log at teardown
+        jenkins.waitUntilNoActivity();
     }
 
     @McpClientTest
@@ -200,6 +206,9 @@ class MultibranchExtensionTest {
                         .isInstanceOf(AccessDeniedException.class);
             }
         }
+
+        // let the queued indexing finish, or Windows can't delete its open indexing.log at teardown
+        jenkins.waitUntilNoActivity();
     }
 
     @McpClientTest
@@ -233,6 +242,9 @@ class MultibranchExtensionTest {
             assertThat(result.scanUrl()).isEqualTo(mbp.getComputation().getUrl());
             assertThat(result.scanUrl()).doesNotStartWith("null");
         }
+
+        // let the queued indexing finish, or Windows can't delete its open indexing.log at teardown
+        jenkins.waitUntilNoActivity();
     }
 
     @Test
