@@ -220,6 +220,10 @@ public class JobScmExtension implements McpServerExtension {
      * configuration. {@link SCMTriggerItem#getSCMs()} would load the last build of the job instead. Doing that
      * for every branch and merge request job makes the search slow on a controller with many of them.
      *
+     * <p>A dead branch (a deleted branch or a closed pull or merge request whose job is still kept) only has a
+     * {@link hudson.scm.NullSCM}, so its repository is known only from its builds: it falls back to
+     * {@link SCMTriggerItem#getSCMs()}.
+     *
      * <p>branch-api is an optional dependency. Without it, {@link MultiBranchProject} cannot be loaded, so the
      * plugin check has to come before the {@code instanceof} check.
      */
@@ -230,7 +234,7 @@ public class JobScmExtension implements McpServerExtension {
             BranchProjectFactory factory = multiBranchProject.getProjectFactory();
             if (factory.isProject(project)) {
                 Branch branch = factory.getBranch(project);
-                if (branch != null && branch.getScm() != null) {
+                if (branch != null && !(branch instanceof Branch.Dead) && branch.getScm() != null) {
                     return List.of(branch.getScm());
                 }
             }

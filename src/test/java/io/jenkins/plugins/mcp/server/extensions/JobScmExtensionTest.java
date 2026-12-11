@@ -28,6 +28,7 @@ package io.jenkins.plugins.mcp.server.extensions;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.cloudbees.hudson.plugins.folder.computed.DefaultOrphanedItemStrategy;
 import com.jayway.jsonpath.Configuration;
 import com.jayway.jsonpath.DocumentContext;
 import com.jayway.jsonpath.JsonPath;
@@ -41,6 +42,7 @@ import io.modelcontextprotocol.spec.McpSchema;
 import java.io.File;
 import java.util.List;
 import java.util.Map;
+import jenkins.branch.Branch;
 import jenkins.branch.BranchProperty;
 import jenkins.branch.BranchSource;
 import jenkins.branch.DefaultBranchPropertyStrategy;
@@ -277,6 +279,51 @@ public class JobScmExtensionTest {
                     .isFalse();
             assertThat(otherRepo.content()).first().isInstanceOfSatisfying(McpSchema.TextContent.class, text -> {
                 assertThat(text.text()).doesNotContain("multibranch/master");
+            });
+        }
+    }
+
+    @McpClientTest
+    void testFindJobsWithScmUrlMultibranchDeadBranchUsesBuildScm(
+            JenkinsRule jenkins, GitSampleRepoRule gitRepo, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
+            throws Exception {
+        gitRepo.init();
+        gitRepo.write("Jenkinsfile", "node { checkout scm }");
+        gitRepo.git("add", "Jenkinsfile");
+        gitRepo.git("commit", "--message=initial commit");
+        gitRepo.git("branch", "feature");
+        String repoRoot = gitRepo.getRoot().getAbsolutePath().replace(File.separator, "/");
+
+        // Index and build both branches, keeping the jobs of branches that are deleted later.
+        GitSCMSource scmSource = new GitSCMSource(repoRoot);
+        scmSource.setTraits(List.of(new BranchDiscoveryTrait()));
+        WorkflowMultiBranchProject multibranch = jenkins.createProject(WorkflowMultiBranchProject.class, "multibranch");
+        multibranch.getSourcesList().add(new BranchSource(scmSource));
+        multibranch.setOrphanedItemStrategy(new DefaultOrphanedItemStrategy(false, "", ""));
+        multibranch.scheduleBuild2(0).getFuture().get();
+        jenkins.waitUntilNoActivity();
+
+        WorkflowJob featureJob = multibranch.getItem("feature");
+        assertThat(featureJob).isNotNull();
+        jenkins.assertBuildStatusSuccess(featureJob.getLastBuild());
+
+        // Delete the branch and index again: the job is kept as a dead branch, which has no SCM of its own.
+        gitRepo.git("branch", "-D", "feature");
+        multibranch.scheduleBuild2(0).getFuture().get();
+        jenkins.waitUntilNoActivity();
+
+        assertThat(multibranch.getItem("feature")).isSameAs(featureJob);
+        assertThat(multibranch.getProjectFactory().getBranch(featureJob)).isInstanceOf(Branch.Dead.class);
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            var matching = client.callTool(
+                    new McpSchema.CallToolRequest("findJobsWithScmUrl", Map.of("scmUrl", "file://" + repoRoot)));
+            assertThat(matching.isError())
+                    .as("Expected successful message. Content:", matching.content())
+                    .isFalse();
+            assertThat(matching.content()).first().isInstanceOfSatisfying(McpSchema.TextContent.class, text -> {
+                assertThat(text.text()).contains("multibranch/master");
+                assertThat(text.text()).contains("multibranch/feature");
             });
         }
     }
