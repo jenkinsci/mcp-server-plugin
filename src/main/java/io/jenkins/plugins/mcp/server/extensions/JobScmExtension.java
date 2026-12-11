@@ -67,6 +67,11 @@ public class JobScmExtension implements McpServerExtension {
         return gitPlugin != null && gitPlugin.isActive();
     }
 
+    public static boolean isBranchApiPluginInstalled() {
+        var branchApiPlugin = Jenkins.get().getPluginManager().getPlugin("branch-api");
+        return branchApiPlugin != null && branchApiPlugin.isActive();
+    }
+
     @Tool(
             description = "Retrieves scm configurations of a Jenkins job",
             annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false))
@@ -155,9 +160,10 @@ public class JobScmExtension implements McpServerExtension {
         }
 
         URIish uri = new URIish(scmUrl);
+        boolean branchApiInstalled = isBranchApiPluginInstalled();
 
         return Jenkins.get().getAllItems(Job.class).stream()
-                .filter(job -> matchesScm(job, uri, branch))
+                .filter(job -> matchesScm(job, uri, branch, branchApiInstalled))
                 .skip(skip)
                 .limit(limit)
                 .map(JobScmExtension::toSimpleJob)
@@ -181,13 +187,13 @@ public class JobScmExtension implements McpServerExtension {
     public record SimpleJob(
             String name, String displayName, String fullDisplayName, String fullName, String url, String lastResult) {}
 
-    private boolean matchesScm(Job<?, ?> project, URIish uri, String branch) {
+    private boolean matchesScm(Job<?, ?> project, URIish uri, String branch, boolean branchApiInstalled) {
         SCMTriggerItem scmTriggerItem = SCMTriggerItem.SCMTriggerItems.asSCMTriggerItem(project);
         if (scmTriggerItem == null) {
             return false;
         }
 
-        for (SCM scm : scmsToMatch(project, scmTriggerItem)) {
+        for (SCM scm : scmsToMatch(project, scmTriggerItem, branchApiInstalled)) {
             if (scm instanceof GitSCM) {
                 if (matchesGitSCM(project, (GitSCM) scm, uri, branch)) {
                     if (LOGGER.isLoggable(Level.FINE)) {
@@ -213,10 +219,14 @@ public class JobScmExtension implements McpServerExtension {
      * <p>For a branch job of a multibranch project, this is the SCM of the branch, which is kept in the job
      * configuration. {@link SCMTriggerItem#getSCMs()} would load the last build of the job instead. Doing that
      * for every branch and merge request job makes the search slow on a controller with many of them.
+     *
+     * <p>branch-api is an optional dependency. Without it, {@link MultiBranchProject} cannot be loaded, so the
+     * plugin check has to come before the {@code instanceof} check.
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private static Collection<? extends SCM> scmsToMatch(Job<?, ?> project, SCMTriggerItem scmTriggerItem) {
-        if (project.getParent() instanceof MultiBranchProject multiBranchProject) {
+    private static Collection<? extends SCM> scmsToMatch(
+            Job<?, ?> project, SCMTriggerItem scmTriggerItem, boolean branchApiInstalled) {
+        if (branchApiInstalled && project.getParent() instanceof MultiBranchProject multiBranchProject) {
             BranchProjectFactory factory = multiBranchProject.getProjectFactory();
             if (factory.isProject(project)) {
                 Branch branch = factory.getBranch(project);
