@@ -31,6 +31,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import hudson.Extension;
 import hudson.ExtensionComponent;
 import hudson.PluginWrapper;
+import hudson.init.Terminator;
 import hudson.model.UnprotectedRootAction;
 import hudson.security.Permission;
 import hudson.security.csrf.CrumbExclusion;
@@ -288,6 +289,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
     }
 
     HttpServletSseServerTransportProvider httpServletSseServerTransportProvider;
+    SseSessions sseSessions;
     HttpServletStreamableServerTransportProvider httpServletStreamableServerTransportProvider;
     HttpServletStatelessServerTransport httpServletStatelessServerTransport;
 
@@ -296,6 +298,15 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
      * skip the monitor (double-checked locking) without an unsynchronized read of a plain flag.
      */
     private volatile boolean initialized = false;
+
+    /** Stops the SSE keep-alive threads when Jenkins shuts down. */
+    @Terminator
+    @Restricted(NoExternalUse.class)
+    public void stopSseKeepAlive() {
+        if (sseSessions != null) {
+            sseSessions.stopKeepAlive();
+        }
+    }
 
     public static String getRequestedResourcePath(HttpServletRequest httpServletRequest) {
         return httpServletRequest
@@ -610,11 +621,17 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .sseEndpoint(SSE_ENDPOINT)
                 .messageEndpoint("/" + MCP_SERVER_MESSAGE)
                 .contextExtractor(createExtractor())
-                .keepAliveInterval(keepAliveInterval > 0 ? Duration.ofSeconds(keepAliveInterval) : null)
+                // SseSessions pings these sessions, see there
                 .build();
 
-        io.modelcontextprotocol.server.McpServer.sync(new PermissionFilteringServerTransportProvider(
-                        httpServletSseServerTransportProvider, toolPermissions))
+        sseSessions = new SseSessions(httpServletSseServerTransportProvider);
+        if (keepAliveInterval > 0) {
+            Duration interval = Duration.ofSeconds(keepAliveInterval);
+            sseSessions.startKeepAlive(interval, interval);
+        }
+
+        io.modelcontextprotocol.server.McpServer.sync(
+                        new PermissionFilteringServerTransportProvider(sseSessions, toolPermissions))
                 .serverInfo(pluginName, pluginVersion)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
                 .jsonSchemaValidator(sessionValidator)
@@ -1037,17 +1054,24 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         log.info("SSE connection started from {}", clientInfo);
         McpConnectionMetrics.recordSseConnectionStart();
         boolean endsLater = false;
+        SseSessions.Session session = null;
         try {
             httpServletSseServerTransportProvider.service(request, response);
+            session = sseSessions.takeCreatedSession();
             // The transport keeps the stream open asynchronously and returns at once, so the
             // connection only ends when the async request does.
-            endsLater = endWhenAsyncRequestEnds(request, clientInfo);
+            endsLater = endWhenAsyncRequestEnds(request, clientInfo, sseSessions, session);
         } catch (IOException e) {
             log.warn("SSE connection error from {}: {}", clientInfo, e.getMessage());
             McpConnectionMetrics.recordConnectionError();
             throw e;
         } finally {
+            if (session == null) {
+                // The transport adds the session before it writes the endpoint event, which can throw
+                session = sseSessions.takeCreatedSession();
+            }
             if (!endsLater) {
+                sseSessions.close(session);
                 McpConnectionMetrics.recordSseConnectionEnd();
                 log.info("SSE connection ended from {}", clientInfo);
             }
@@ -1055,11 +1079,13 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
     }
 
     /**
-     * Records the end of an SSE connection when its async request completes, times out or fails.
+     * Ends an SSE connection when its async request completes, times out or fails: records the end and
+     * closes the session, which removes it from the transport.
      *
-     * @return false if the request is not async (any more), so the caller has to record the end itself
+     * @return false if the request is not async (any more), so the caller has to end the connection itself
      */
-    private static boolean endWhenAsyncRequestEnds(HttpServletRequest request, String clientInfo) {
+    private static boolean endWhenAsyncRequestEnds(
+            HttpServletRequest request, String clientInfo, SseSessions sseSessions, SseSessions.Session session) {
         if (!request.isAsyncStarted()) {
             return false;
         }
@@ -1087,6 +1113,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
 
             private void end() {
                 if (ended.compareAndSet(false, true)) {
+                    sseSessions.close(session);
                     McpConnectionMetrics.recordSseConnectionEnd();
                     log.info("SSE connection ended from {}", clientInfo);
                 }
