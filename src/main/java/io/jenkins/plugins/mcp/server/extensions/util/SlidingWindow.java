@@ -36,7 +36,8 @@ public class SlidingWindow<E> {
 
     public SlidingWindow(int maxSize) {
         this.maxSize = maxSize;
-        this.deque = new ArrayDeque<>(maxSize);
+        // Grow as lines arrive: maxSize can be large while the log is short.
+        this.deque = new ArrayDeque<>();
     }
 
     public boolean add(E e) {
