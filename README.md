@@ -36,6 +36,7 @@ The following system properties can be used to configure the MCP Server plugin:
 - disable streamable HTTP endpoint with `io.jenkins.plugins.mcp.server.Endpoint.disableMcpStreamable=true` (default false)
 - allow anonymous MCP clients to skip the CSRF crumb with `io.jenkins.plugins.mcp.server.Endpoint.allowUnauthenticatedMcp=true` (default false)
 - reclaim idle Streamable HTTP sessions with `io.jenkins.plugins.mcp.server.Endpoint.sessionSweepInterval=1800` (seconds, default 1800, 0 disables)
+- customize the MCP server name reported in `serverInfo` with `io.jenkins.plugins.mcp.server.Endpoint.serverName=My Jenkins` (default `Jenkins MCP Server Plugin`)
 - longest server `instructions` text sent to clients with `io.jenkins.plugins.mcp.server.McpServerConfiguration.maxInstructionsLength=10000` (default 10,000 characters; see [Server instructions](#server-instructions))
 
 > [!WARNING]

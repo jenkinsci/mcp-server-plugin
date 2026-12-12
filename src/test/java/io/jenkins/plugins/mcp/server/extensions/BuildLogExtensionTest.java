@@ -341,6 +341,68 @@ public class BuildLogExtensionTest {
         }
     }
 
+    /**
+     * Small models routinely send scalars as strings: "true" for a boolean, "1" for an integer. The call should
+     * still work, because the tool can read those just fine.
+     */
+    @McpClientTest
+    void testSearchBuildLogAcceptsScalarsSentAsStrings(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "string-scalars-job");
+        project.setDefinition(
+                new CpsFlowDefinition("echo 'Error 123'\n" + "echo 'Error 456'\n" + "echo 'Success'", true));
+        project.scheduleBuild2(0).get();
+        await().atMost(10, SECONDS).until(() -> project.getLastBuild() != null);
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            Map<String, Object> params = new HashMap<>();
+            params.put("jobFullName", project.getFullName());
+            params.put("buildNumber", "1");
+            params.put("pattern", "Error \\d+");
+            params.put("useRegex", "true");
+            params.put("ignoreCase", "false");
+            params.put("maxMatches", "1");
+            var response = client.callTool(new McpSchema.CallToolRequest("searchBuildLog", params));
+
+            assertThat(response.isError())
+                    .as("response: %s", response.content())
+                    .isFalse();
+            assertThat(response.content().get(0)).isInstanceOfSatisfying(McpSchema.TextContent.class, text -> {
+                var result = JsonPath.using(Configuration.defaultConfiguration())
+                        .parse(text.text())
+                        .read("$.result", Map.class);
+                assertThat((Boolean) result.get("useRegex")).isTrue();
+                assertThat((Boolean) result.get("ignoreCase")).isFalse();
+                // two lines match, so getting one back shows maxMatches was applied
+                assertThat((Integer) result.get("matchCount")).isEqualTo(1);
+            });
+        }
+    }
+
+    /** Lenient on types, not on meaning: a string that is not a boolean is still refused. */
+    @McpClientTest
+    void testSearchBuildLogStillRejectsAStringThatIsNotABoolean(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "not-a-boolean-job");
+        project.setDefinition(new CpsFlowDefinition("echo 'Error 123'", true));
+        project.scheduleBuild2(0).get();
+        await().atMost(10, SECONDS).until(() -> project.getLastBuild() != null);
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            Map<String, Object> params = new HashMap<>();
+            params.put("jobFullName", project.getFullName());
+            params.put("pattern", "Error");
+            params.put("useRegex", "maybe");
+            var response = client.callTool(new McpSchema.CallToolRequest("searchBuildLog", params));
+
+            assertThat(response.isError()).isTrue();
+            assertThat(response.content().get(0))
+                    .isInstanceOfSatisfying(
+                            McpSchema.TextContent.class,
+                            text -> assertThat(text.text()).contains("input validation failed"));
+        }
+    }
+
     @McpClientTest
     void testGetBuildLogCursorPagination(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
             throws Exception {

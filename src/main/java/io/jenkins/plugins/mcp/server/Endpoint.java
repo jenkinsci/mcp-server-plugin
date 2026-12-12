@@ -38,6 +38,7 @@ import io.jenkins.plugins.mcp.server.annotation.Tool;
 import io.jenkins.plugins.mcp.server.authz.PermissionFilteringServerTransportProvider;
 import io.jenkins.plugins.mcp.server.authz.PermissionFilteringStatelessTransport;
 import io.jenkins.plugins.mcp.server.authz.ToolListFilteringHttpServletResponse;
+import io.jenkins.plugins.mcp.server.tool.LenientJsonSchemaValidator;
 import io.jenkins.plugins.mcp.server.tool.McpToolWrapper;
 import io.jenkins.plugins.mcp.server.tool.ToolPermissions;
 import io.modelcontextprotocol.common.McpTransportContext;
@@ -243,6 +244,14 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             SystemProperties.getBoolean(Endpoint.class.getName() + ".allowUnauthenticatedMcp", false);
 
     /**
+     * Optional custom MCP server name returned in {@code serverInfo}.
+     * Can be set via {@code io.jenkins.plugins.mcp.server.Endpoint.serverName} or updated before the first
+     * MCP request initializes the transports. When unset or blank, falls back to the plugin display name.
+     */
+    @SuppressFBWarnings(value = "MS_SHOULD_BE_FINAL", justification = "Accessible via System Groovy Scripts")
+    public static String SERVER_NAME = SystemProperties.getString(Endpoint.class.getName() + ".serverName");
+
+    /**
      * JSON object mapper for serialization/deserialization
      */
     private final JsonMapper objectMapper = new JsonMapper();
@@ -292,6 +301,14 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         return httpServletRequest
                 .getRequestURI()
                 .substring(httpServletRequest.getContextPath().length());
+    }
+
+    static String resolveServerName(String defaultName) {
+        String configured = SERVER_NAME;
+        if (StringUtils.isBlank(configured)) {
+            configured = SystemProperties.getString(Endpoint.class.getName() + ".serverName");
+        }
+        return StringUtils.isNotBlank(configured) ? configured.trim() : defaultName;
     }
 
     /**
@@ -355,6 +372,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 pluginName = "Jenkins " + wrapper.getDisplayName();
                 pluginVersion = wrapper.getVersion();
             }
+            String serverName = resolveServerName(pluginName);
 
             McpSchema.ServerCapabilities serverCapabilities = McpSchema.ServerCapabilities.builder()
                     .tools(true)
@@ -390,7 +408,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                         prompts,
                         resources,
                         rootUrl,
-                        pluginName,
+                        serverName,
                         pluginVersion,
                         instructions);
             }
@@ -398,7 +416,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             // Initialize stateless transport if enabled
             if (!DISABLE_MCP_STATELESS) {
                 initStateless(
-                        serverCapabilities, resolvedTools, prompts, resources, pluginName, pluginVersion, instructions);
+                        serverCapabilities, resolvedTools, prompts, resources, serverName, pluginVersion, instructions);
             }
 
             // Publish only after every transport exists. An earlier write would let a concurrent
@@ -591,6 +609,11 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                         ? candidate.newWrapper(objectMapper).asSyncToolSpecification()
                         : secureSyncTool(candidate.spec()))
                 .toList();
+        var sessionValidator = new LenientJsonSchemaValidator(
+                new DefaultJsonSchemaValidator(objectMapper),
+                allTools.stream()
+                        .map(McpServerFeatures.SyncToolSpecification::tool)
+                        .toList());
 
         httpServletSseServerTransportProvider = HttpServletSseServerTransportProvider.builder()
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
@@ -606,7 +629,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .serverInfo(pluginName, pluginVersion)
                 .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper))
+                .jsonSchemaValidator(sessionValidator)
                 .capabilities(serverCapabilities)
                 .tools(allTools)
                 .prompts(prompts)
@@ -625,7 +648,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .serverInfo(pluginName, pluginVersion)
                 .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper))
+                .jsonSchemaValidator(sessionValidator)
                 .capabilities(serverCapabilities)
                 .tools(allTools)
                 .prompts(prompts)
@@ -650,6 +673,11 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
 
         // Convert resolved tool specs to stateless tool specs
         var statelessTools = convertToStatelessTools(resolvedTools);
+        var statelessValidator = new LenientJsonSchemaValidator(
+                new DefaultJsonSchemaValidator(objectMapper),
+                statelessTools.stream()
+                        .map(McpStatelessServerFeatures.SyncToolSpecification::tool)
+                        .toList());
         var statelessPrompts = convertToStatelessPrompts(prompts);
         var statelessResources = convertToStatelessResources(resources);
 
@@ -663,7 +691,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .serverInfo(pluginName, pluginVersion)
                 .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper))
+                .jsonSchemaValidator(statelessValidator)
                 .capabilities(serverCapabilities)
                 .tools(statelessTools)
                 .prompts(statelessPrompts)
@@ -695,7 +723,11 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .tool(spec.tool())
                 .callHandler((exchange, request) -> McpToolWrapper.callWithCapturedAuth(
                         exchange == null ? null : exchange.transportContext(),
-                        () -> spec.callHandler().apply(exchange, request)))
+                        () -> spec.callHandler()
+                                .apply(
+                                        exchange,
+                                        LenientJsonSchemaValidator.coerceArguments(
+                                                spec.tool().inputSchema(), request))))
                 .build();
     }
 
@@ -709,7 +741,13 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         return McpStatelessServerFeatures.SyncToolSpecification.builder()
                 .tool(sessionTool.tool())
                 .callHandler((context, request) -> McpToolWrapper.callWithCapturedAuth(
-                        context, () -> sessionTool.callHandler().apply(null, request)))
+                        context,
+                        () -> sessionTool
+                                .callHandler()
+                                .apply(
+                                        null,
+                                        LenientJsonSchemaValidator.coerceArguments(
+                                                sessionTool.tool().inputSchema(), request))))
                 .build();
     }
 

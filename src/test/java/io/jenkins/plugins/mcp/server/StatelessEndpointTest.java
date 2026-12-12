@@ -78,6 +78,17 @@ public class StatelessEndpointTest {
         }
     }
 
+    /** The stateless transport builds its own server, so check it reads "0" as an integer too. */
+    @Test
+    void testStatelessAcceptsAnIntegerSentAsAString(JenkinsRule jenkins) throws Exception {
+        try (StatelessMcpTestClient client = new StatelessMcpTestClient(jenkins)) {
+            McpSchema.CallToolResult response = client.callTool("getJobs", Map.of("skip", "0"));
+            assertThat(response.isError())
+                    .as("response: %s", response.content())
+                    .isFalse();
+        }
+    }
+
     @Test
     void testStatelessSayHelloTool(JenkinsRule jenkins) throws Exception {
         try (StatelessMcpTestClient client = new StatelessMcpTestClient(jenkins)) {
