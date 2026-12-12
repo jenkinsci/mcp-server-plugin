@@ -40,6 +40,7 @@ import io.jenkins.plugins.mcp.server.extensions.util.BoundedCharSequence;
 import io.jenkins.plugins.mcp.server.extensions.util.SlidingWindow;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
@@ -131,6 +132,9 @@ public class BuildLogsExtension implements McpServerExtension {
                         // Let bad-input errors (invalid or wrong-build cursor) bubble up so the caller
                         // sees them; only unexpected failures get swallowed below.
                         throw e;
+                    } catch (InterruptedIOException e) {
+                        log.debug("Log read cancelled for job {} build {}", jobFullName, buildNumber);
+                        return null;
                     } catch (Exception e) {
                         log.error("Error reading log for job {} build {}", jobFullName, buildNumber, e);
                         return null;
@@ -203,6 +207,9 @@ public class BuildLogsExtension implements McpServerExtension {
                     } catch (IllegalArgumentException e) {
                         // Something the caller can fix. Let it through so they see why.
                         throw e;
+                    } catch (InterruptedIOException e) {
+                        log.debug("Log search cancelled for job {} build {}", jobFullName, buildNumber);
+                        return null;
                     } catch (Exception e) {
                         log.error("Error searching log for job {} build {}", jobFullName, buildNumber, e);
                         return null;
@@ -284,7 +291,7 @@ public class BuildLogsExtension implements McpServerExtension {
         }
 
         // Tail read (negative skip, or skip == 0 with negative limit): we need the total to resolve
-        // the window, so we make one full pass. totalLines is exact in this branch.
+        // the window, so we read the whole log (see readTail). totalLines is exact in this branch.
         return readTail(run, charset, skip, limit, maxLimit);
     }
 
@@ -381,8 +388,8 @@ public class BuildLogsExtension implements McpServerExtension {
     /**
      * Tail read. One full pass that counts total lines and keeps only the trailing slice that could
      * fall inside the requested window in a bounded ring buffer. Replaces the previous count-then-
-     * extract approach (two full passes) with a single pass. Only a window that reaches back past the
-     * ring buffer needs a second pass.
+     * extract approach (two full passes) with a single pass. A window that reaches back past the ring
+     * buffer gets a second, short read that starts from the nearest checkpoint.
      */
     private BuildLogResponse readTail(Run<?, ?> run, Charset charset, long skip, int limit, int maxLimit)
             throws IOException {
@@ -398,7 +405,10 @@ public class BuildLogsExtension implements McpServerExtension {
 
         AnnotatedLargeText<?> logText = run.getLogText();
         long start = System.currentTimeMillis();
-        TailLineCollector collector = new TailLineCollector(charset, capacity);
+        // A window wider than the ring can't be served from it, so skip the ring and only note where
+        // every `capacity`-th line starts. A second read then begins close to the window.
+        boolean farBack = theoretical > capacity;
+        TailLineCollector collector = new TailLineCollector(charset, capacity, farBack);
         drain(logText, 0L, collector);
         collector.forceEol();
         long total = collector.totalLines;
@@ -415,11 +425,25 @@ public class BuildLogsExtension implements McpServerExtension {
         }
         long endExclusive = Math.min(resolvedSkip + resolvedLimit, total);
 
-        // The ring only holds the last `capacity` lines. A window that starts before them is read with
-        // a second pass from the front, which keeps just the requested lines.
-        if (resolvedSkip < total - capacity) {
+        // Read the window again from the last checkpoint at or before its first line.
+        if (farBack && total > 0) {
             BuildLogResponse window = readForward(
-                    run, charset, 0L, resolvedSkip, (int) (endExclusive - resolvedSkip), true, resolvedSkip);
+                    run,
+                    charset,
+                    collector.checkpoints.get((int) (resolvedSkip / capacity)),
+                    resolvedSkip % capacity,
+                    (int) (endExclusive - resolvedSkip),
+                    true,
+                    resolvedSkip);
+            if (log.isDebugEnabled()) {
+                log.debug(
+                        "tail read skip {} limit {} total {} -> re-read {} lines, time: {} ms",
+                        skip,
+                        limit,
+                        total,
+                        window.lines().size(),
+                        System.currentTimeMillis() - start);
+            }
             return new BuildLogResponse(
                     window.lines(),
                     window.hasMoreContent(),
@@ -470,12 +494,18 @@ public class BuildLogsExtension implements McpServerExtension {
     private static void drain(AnnotatedLargeText<?> logText, long startByte, OutputStream out) throws IOException {
         long end = logText.length();
         long pos = startByte;
-        BufferedOutputStream buffered = new BufferedOutputStream(out, 8192);
-        while (pos < end) {
-            // Stop reading if the call was cancelled.
-            if (Thread.currentThread().isInterrupted()) {
-                throw new InterruptedIOException("Log read cancelled at byte " + pos);
+        // Stop on cancel. A finished log is copied in one writeRawLogTo call, so check every chunk.
+        OutputStream cancellable = new FilterOutputStream(out) {
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedIOException("Log read cancelled");
+                }
+                out.write(b, off, len);
             }
+        };
+        BufferedOutputStream buffered = new BufferedOutputStream(cancellable, 8192);
+        while (pos < end) {
             long newPos = logText.writeRawLogTo(pos, buffered);
             if (newPos <= pos) {
                 break;
@@ -756,19 +786,32 @@ public class BuildLogsExtension implements McpServerExtension {
         }
     }
 
-    /** Counts all lines and keeps the last {@code capacity} of them (raw) in a ring buffer. */
+    /**
+     * Counts all lines and keeps the last {@code capacity} of them (raw) in a ring buffer. With
+     * {@code farBack} it keeps no lines and records the byte offset where every {@code capacity}-th
+     * line starts instead.
+     */
     private static final class TailLineCollector extends PlainTextLineCollector {
         private final SlidingWindow<TailLine> window;
+        private final int capacity;
+        private final boolean farBack;
+        private final List<Long> checkpoints = new ArrayList<>();
         private long totalLines;
 
-        TailLineCollector(Charset charset, int capacity) {
+        TailLineCollector(Charset charset, int capacity, boolean farBack) {
             super(charset);
             this.window = new SlidingWindow<>(Math.max(1, capacity));
+            this.capacity = Math.max(1, capacity);
+            this.farBack = farBack;
         }
 
         @Override
         protected void onLine(long index, byte[] in, int sz, long lineStart, long lineEnd) {
-            window.add(new TailLine(index, Arrays.copyOf(in, sz), lineEnd));
+            if (!farBack) {
+                window.add(new TailLine(index, Arrays.copyOf(in, sz), lineEnd));
+            } else if (index % capacity == 0) {
+                checkpoints.add(lineStart);
+            }
             totalLines = index + 1;
         }
     }
