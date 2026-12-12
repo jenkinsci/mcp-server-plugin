@@ -525,6 +525,10 @@ public class BuildLogsExtension implements McpServerExtension {
         };
         BufferedOutputStream buffered = new BufferedOutputStream(cancellable, 8192);
         while (pos < end) {
+            // The filter misses a running log whose tail has no complete line yet: nothing is written.
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedIOException("Log read cancelled at byte " + pos);
+            }
             long newPos = logText.writeRawLogTo(pos, buffered);
             if (newPos <= pos) {
                 break;
