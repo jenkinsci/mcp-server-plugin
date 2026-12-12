@@ -77,6 +77,7 @@ public class EndPointTest {
                             "getSystemLog",
                             "getLogRecorders",
                             "cancelBuild",
+                            "scanMultibranchPipeline",
                             "getPipelineStages",
                             "getStageLog");
         }

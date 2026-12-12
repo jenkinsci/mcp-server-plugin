@@ -54,6 +54,7 @@ public class StatelessMcpTestClient implements Closeable {
     private final JacksonMcpJsonMapper jsonMapper;
     private final AtomicInteger requestId = new AtomicInteger(0);
     private McpSchema.ServerCapabilities serverCapabilities;
+    private McpSchema.Implementation serverInfo;
     private final String authorizationHeader;
 
     public StatelessMcpTestClient(JenkinsRule jenkins) throws IOException {
@@ -78,6 +79,7 @@ public class StatelessMcpTestClient implements Closeable {
         McpSchema.InitializeResult initResult =
                 jsonMapper.convertValue(response.result(), McpSchema.InitializeResult.class);
         this.serverCapabilities = initResult.capabilities();
+        this.serverInfo = initResult.serverInfo();
 
         // Send initialized notification
         sendNotification(McpSchema.METHOD_NOTIFICATION_INITIALIZED);
@@ -88,6 +90,13 @@ public class StatelessMcpTestClient implements Closeable {
      */
     public McpSchema.ServerCapabilities getServerCapabilities() {
         return serverCapabilities;
+    }
+
+    /**
+     * Gets server info after initialization.
+     */
+    public McpSchema.Implementation getServerInfo() {
+        return serverInfo;
     }
 
     /**
