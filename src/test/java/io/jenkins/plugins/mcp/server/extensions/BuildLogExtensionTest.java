@@ -500,12 +500,14 @@ public class BuildLogExtensionTest {
         String previous = System.clearProperty(maxLimit);
         try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
             // The windows as they are while the max limit is larger than the log.
-            long[][] windows = {{-30, 5}, {-12, 5}, {-11, 5}, {-10, 5}, {-8, -5}};
+            long[][] windows = {{-30, 5}, {-12, 5}, {-11, 5}, {-10, 5}, {-8, -5}, {Long.MIN_VALUE, 5}};
             List<Map<String, Object>> expected = new ArrayList<>();
             for (long[] w : windows) {
                 expected.add(getBuildLogResult(client, project.getFullName(), w[0], (int) w[1], null));
             }
             assertThat(toStringList(expected.get(0).get("lines"))).hasSize(5);
+            // A skip far before line 1 must not overflow: it reads from the top.
+            assertThat(((Number) expected.get(5).get("startLine")).longValue()).isEqualTo(1L);
 
             // The max limit caps how many lines are returned, not how far from the end they may be.
             System.setProperty(maxLimit, "10");
