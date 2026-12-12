@@ -398,15 +398,25 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 rootUrl = "";
             }
 
+            String instructions = McpServerConfiguration.get().instructionsForServer();
+
             // Initialize session-based transports if SSE or Streamable enabled
             if (!DISABLE_MCP_SSE || !DISABLE_MCP_STREAMABLE) {
                 initSessionBased(
-                        serverCapabilities, resolvedTools, prompts, resources, rootUrl, serverName, pluginVersion);
+                        serverCapabilities,
+                        resolvedTools,
+                        prompts,
+                        resources,
+                        rootUrl,
+                        serverName,
+                        pluginVersion,
+                        instructions);
             }
 
             // Initialize stateless transport if enabled
             if (!DISABLE_MCP_STATELESS) {
-                initStateless(serverCapabilities, resolvedTools, prompts, resources, serverName, pluginVersion);
+                initStateless(
+                        serverCapabilities, resolvedTools, prompts, resources, serverName, pluginVersion, instructions);
             }
 
             // Publish only after every transport exists. An earlier write would let a concurrent
@@ -591,7 +601,8 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             List<McpServerFeatures.SyncResourceSpecification> resources,
             String rootUrl,
             String pluginName,
-            String pluginVersion) {
+            String pluginVersion,
+            String instructions) {
 
         List<McpServerFeatures.SyncToolSpecification> allTools = resolvedTools.stream()
                 .map(candidate -> candidate.method() != null
@@ -616,6 +627,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         io.modelcontextprotocol.server.McpServer.sync(new PermissionFilteringServerTransportProvider(
                         httpServletSseServerTransportProvider, toolPermissions))
                 .serverInfo(pluginName, pluginVersion)
+                .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
                 .jsonSchemaValidator(sessionValidator)
                 .capabilities(serverCapabilities)
@@ -634,6 +646,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
 
         io.modelcontextprotocol.server.McpServer.sync(httpServletStreamableServerTransportProvider)
                 .serverInfo(pluginName, pluginVersion)
+                .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
                 .jsonSchemaValidator(sessionValidator)
                 .capabilities(serverCapabilities)
@@ -655,7 +668,8 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             List<McpServerFeatures.SyncPromptSpecification> prompts,
             List<McpServerFeatures.SyncResourceSpecification> resources,
             String pluginName,
-            String pluginVersion) {
+            String pluginVersion,
+            String instructions) {
 
         // Convert resolved tool specs to stateless tool specs
         var statelessTools = convertToStatelessTools(resolvedTools);
@@ -675,6 +689,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
 
         McpServer.sync(new PermissionFilteringStatelessTransport(httpServletStatelessServerTransport, toolPermissions))
                 .serverInfo(pluginName, pluginVersion)
+                .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
                 .jsonSchemaValidator(statelessValidator)
                 .capabilities(serverCapabilities)
