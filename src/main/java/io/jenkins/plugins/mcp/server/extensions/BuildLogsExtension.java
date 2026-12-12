@@ -109,19 +109,8 @@ public class BuildLogsExtension implements McpServerExtension {
                                     "Opaque cursor previously returned as 'nextCursor'. When set, reading resumes from that position; 'skip' is ignored and 'startLine', 'endLine' and 'totalLines' are reported as -1 (the cursor doesn't carry line numbers). The cursor is tied to the (job, buildNumber) it was issued for; passing it for a different build is rejected as invalid",
                             required = false)
                     String cursor) {
-        if (limit == null || limit == 0) {
-            // With no explicit window at all, default to the TAIL of the log: for CI logs the
-            // interesting lines (errors, result) live at the end, while the head is checkout
-            // noise. When the caller positions the window via 'skip', keep the historical
-            // forward-reading default.
-            limit = (skip == null) ? -100 : 100;
-        }
-        if (skip == null) {
-            skip = 0L;
-        }
-
-        final int limitF = limit;
-        final long skipF = skip;
+        final int limitF = defaultLimit(skip, limit);
+        final long skipF = skip == null ? 0L : skip;
         final String cursorF = cursor;
         return getBuildByNumberOrLast(jobFullName, buildNumber)
                 .map(build -> {
@@ -209,6 +198,85 @@ public class BuildLogsExtension implements McpServerExtension {
                     }
                 })
                 .orElse(null);
+    }
+
+    /**
+     * With no explicit window at all, default to the TAIL of the log: for CI logs the interesting lines (errors,
+     * result) live at the end, while the head is checkout noise. When the caller positions the window via 'skip',
+     * keep the historical forward-reading default.
+     */
+    private static int defaultLimit(Long skip, Integer limit) {
+        if (limit == null || limit == 0) {
+            return (skip == null) ? -100 : 100;
+        }
+        return limit;
+    }
+
+    /**
+     * Reads a window of lines from several logs read one after the other, such as the logs of the steps of one
+     * Pipeline stage, with the same {@code skip}/{@code limit} rules and defaults as {@link #getBuildLog}. Each log
+     * is read as a non-blocking snapshot. A log that does not end with a newline ends its last line anyway. There
+     * is no cursor, since a byte offset means nothing across several logs.
+     */
+    static BuildLogResponse readLines(
+            List<? extends AnnotatedLargeText<?>> logs, Charset charset, Long skip, Integer limit) throws IOException {
+        int requestedLimit = defaultLimit(skip, limit);
+        long requestedSkip = skip == null ? 0L : skip;
+        int maxLimit = SystemProperties.getInteger(BuildLogsExtension.class.getName() + ".limit.max", 10000);
+        int absLimit = (int) Math.min(Math.abs((long) requestedLimit), maxLimit);
+
+        if ((requestedSkip >= 0 && requestedLimit > 0) || (requestedSkip > 0 && requestedLimit < 0)) {
+            // Window [skip, skip + limit), or with a negative limit the window that ends at skip.
+            long resolvedSkip = requestedLimit < 0 ? Math.max(0, requestedSkip - absLimit) : requestedSkip;
+            ForwardLineCollector collector = new ForwardLineCollector(charset, resolvedSkip, absLimit);
+            try {
+                for (AnnotatedLargeText<?> logText : logs) {
+                    drain(logText, 0L, collector);
+                    collector.forceEol();
+                }
+            } catch (StopReading ignored) {
+                // got `limit` lines and saw at least one more
+            }
+            List<String> lines = collector.lines;
+            long startLine = lines.isEmpty() ? -1 : resolvedSkip + 1;
+            long endLine = lines.isEmpty() ? -1 : resolvedSkip + lines.size();
+            return new BuildLogResponse(lines, collector.hasMoreContent, startLine, endLine, -1, null);
+        }
+
+        // End-relative window: one pass that counts the lines and keeps the last ones, as readTail does.
+        long theoretical;
+        if (requestedSkip == 0) {
+            theoretical = absLimit;
+        } else if (requestedLimit > 0) {
+            theoretical = -requestedSkip;
+        } else {
+            theoretical = -requestedSkip + absLimit;
+        }
+        TailLineCollector collector =
+                new TailLineCollector(charset, (int) Math.max(1, Math.min(theoretical, maxLimit)));
+        for (AnnotatedLargeText<?> logText : logs) {
+            drain(logText, 0L, collector);
+            collector.forceEol();
+        }
+        long total = collector.totalLines;
+        long resolvedSkip;
+        if (requestedSkip == 0) {
+            resolvedSkip = Math.max(0, total - absLimit);
+        } else if (requestedLimit > 0) {
+            resolvedSkip = Math.max(0, total + requestedSkip);
+        } else {
+            resolvedSkip = Math.max(0, total + requestedSkip - absLimit);
+        }
+        long endExclusive = Math.min(resolvedSkip + absLimit, total);
+        List<String> lines = new ArrayList<>();
+        for (TailLine entry : collector.window.getRecords()) {
+            if (entry.index() >= resolvedSkip && entry.index() < endExclusive) {
+                lines.add(collector.decode(entry.raw()));
+            }
+        }
+        long startLine = lines.isEmpty() ? -1 : resolvedSkip + 1;
+        long endLine = lines.isEmpty() ? -1 : endExclusive;
+        return new BuildLogResponse(lines, endExclusive < total, startLine, endLine, total, null);
     }
 
     private SearchLogResponse searchLogLines(
