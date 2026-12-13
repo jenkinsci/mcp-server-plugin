@@ -427,15 +427,17 @@ public class McpToolWrapper {
 
         } catch (Exception e) {
             // method.invoke() wraps whatever the tool threw
-            Throwable cause = e instanceof InvocationTargetException ite && ite.getCause() != null ? ite.getCause() : e;
+            boolean fromToolInvocation = e instanceof InvocationTargetException ite && ite.getCause() != null;
+            Throwable cause = fromToolInvocation ? e.getCause() : e;
             String message;
-            if (isCallerFacing(cause) && StringUtils.hasText(cause.getMessage())) {
-                message = cause instanceof AccessDeniedException
-                        ? "AccessDeniedException: " + cause.getMessage()
-                        : cause.getMessage();
+            if (cause instanceof AccessDeniedException && StringUtils.hasText(cause.getMessage())) {
+                message = "AccessDeniedException: " + cause.getMessage();
+                log.debug("Tool '{}' failed: {}", getToolName(), message, e);
+            } else if (fromToolInvocation && isCallerFacing(cause) && StringUtils.hasText(cause.getMessage())) {
+                message = cause.getMessage();
                 log.debug("Tool '{}' failed: {}", getToolName(), message, e);
             } else {
-                // probably a bug: log the details, don't send them to the client
+                // probably a bug or argument conversion failure: log the details, don't send them to the client
                 log.warn("Tool '{}' failed unexpectedly", getToolName(), e);
                 message = "Tool '" + getToolName() + "' failed because of an internal error."
                         + " Check that the arguments match the tool's input schema."
@@ -455,9 +457,7 @@ public class McpToolWrapper {
 
     /** Exceptions that tools throw on purpose, with a message for the caller. */
     private static boolean isCallerFacing(Throwable t) {
-        return t instanceof IllegalArgumentException
-                || t instanceof IllegalStateException
-                || t instanceof AccessDeniedException;
+        return t instanceof IllegalArgumentException || t instanceof IllegalStateException;
     }
 
     /**

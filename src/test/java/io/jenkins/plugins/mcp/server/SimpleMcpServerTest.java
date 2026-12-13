@@ -31,19 +31,26 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.jayway.jsonpath.Configuration;
 import com.jayway.jsonpath.DocumentContext;
 import com.jayway.jsonpath.JsonPath;
+import hudson.ExtensionList;
+import hudson.security.ACL;
 import io.jenkins.plugins.mcp.server.annotation.Tool;
 import io.jenkins.plugins.mcp.server.annotation.ToolParam;
 import io.jenkins.plugins.mcp.server.junit.JenkinsMcpClientBuilder;
 import io.jenkins.plugins.mcp.server.junit.McpClientTest;
 import io.jenkins.plugins.mcp.server.junit.StatelessMcpTestClient;
 import io.jenkins.plugins.mcp.server.junit.TestCrumbIssuerMcpExtension;
+import io.jenkins.plugins.mcp.server.tool.McpToolWrapper;
+import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.util.Map;
+import jenkins.model.Jenkins;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.MockAuthorizationStrategy;
 import org.jvnet.hudson.test.TestExtension;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
+import tools.jackson.databind.json.JsonMapper;
 
 @WithJenkins
 @ExtendWith(TestCrumbIssuerMcpExtension.class)
@@ -152,6 +159,47 @@ public class SimpleMcpServerTest {
         }
     }
 
+    @Test
+    void testArgumentConversionErrorDoesNotLeakJacksonDetails(JenkinsRule jenkins) throws Exception {
+        var server = ExtensionList.lookupSingleton(SampleMcpServer.class);
+        var wrapper = new McpToolWrapper(
+                new JsonMapper(), server, SampleMcpServer.class.getDeclaredMethod("testWithNumericArg", int.class));
+
+        var response = wrapper.asStatelessSyncToolSpecification()
+                .callHandler()
+                .apply(
+                        McpTransportContext.EMPTY,
+                        new McpSchema.CallToolRequest("testWithNumericArg", Map.of("count", "not-a-number")));
+
+        assertThat(response.isError()).isTrue();
+        assertThat(response.content()).first().isInstanceOfSatisfying(McpSchema.TextContent.class, text -> {
+            assertThat(text.text()).contains("internal error");
+            assertThat(text.text())
+                    .doesNotContain("Cannot deserialize")
+                    .doesNotContain("java.lang")
+                    .doesNotContain("not-a-number");
+        });
+    }
+
+    @Test
+    void testDirectPermissionDenialStillReportsAccessDenied(JenkinsRule jenkins) throws Exception {
+        jenkins.jenkins.setSecurityRealm(jenkins.createDummySecurityRealm());
+        jenkins.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy());
+        var server = ExtensionList.lookupSingleton(SampleMcpServer.class);
+        var wrapper = new McpToolWrapper(new JsonMapper(), server, SampleMcpServer.class.getDeclaredMethod("testInt"));
+
+        try (var ignored = ACL.as2(Jenkins.ANONYMOUS2)) {
+            var response = wrapper.asStatelessSyncToolSpecification()
+                    .callHandler()
+                    .apply(McpTransportContext.EMPTY, new McpSchema.CallToolRequest("testInt", Map.of()));
+
+            assertThat(response.isError()).isTrue();
+            assertThat(response.content()).first().isInstanceOfSatisfying(McpSchema.TextContent.class, text -> {
+                assertThat(text.text()).contains("AccessDeniedException");
+            });
+        }
+    }
+
     @TestExtension
     public static class SampleMcpServer implements McpServerExtension {
         @Tool(
@@ -184,6 +232,11 @@ public class SimpleMcpServerTest {
         @Tool
         public int testWithNpe() {
             throw new NullPointerException("internalName is marked non-null but is null");
+        }
+
+        @Tool
+        public int testWithNumericArg(@ToolParam(description = "A number") int count) {
+            return count;
         }
     }
 }
