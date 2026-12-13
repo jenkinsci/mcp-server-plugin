@@ -73,6 +73,29 @@ class BuildLogReadingTest {
         assertDrainIsCancelled(dir.resolve("running"), "partial line", false);
     }
 
+    @Test
+    void drainStopsMidwayThroughAFinishedLog(@TempDir Path dir) throws IOException {
+        // A finished log is copied in one writeRawLogTo call, so only the per-chunk check can stop it.
+        String content = "line\n".repeat(100_000);
+        Path log = Files.writeString(dir.resolve("log"), content);
+        var logText = new AnnotatedLargeText<Void>(log.toFile(), StandardCharsets.UTF_8, true, null);
+        var out = new ByteArrayOutputStream() {
+            @Override
+            public synchronized void write(byte[] b, int off, int len) {
+                super.write(b, off, len);
+                // Cancel as soon as the first chunk arrives.
+                Thread.currentThread().interrupt();
+            }
+        };
+        try {
+            assertThatThrownBy(() -> BuildLogsExtension.drain(logText, 0L, out))
+                    .isInstanceOf(InterruptedIOException.class);
+            assertThat(out.size()).isPositive().isLessThan(content.length());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
     private static void assertDrainIsCancelled(Path log, String content, boolean completed) throws IOException {
         Files.writeString(log, content);
         var logText = new AnnotatedLargeText<Void>(log.toFile(), StandardCharsets.UTF_8, completed, null);
