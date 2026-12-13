@@ -497,23 +497,34 @@ public class BuildLogExtensionTest {
         await().atMost(10, SECONDS).until(() -> project.getLastBuild() != null);
 
         String maxLimit = BuildLogsExtension.class.getName() + ".limit.max";
+        String previous = System.clearProperty(maxLimit);
         try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
             // The windows as they are while the max limit is larger than the log.
-            Map<String, Object> older = getBuildLogResult(client, project.getFullName(), -30L, 5, null);
-            Map<String, Object> across = getBuildLogResult(client, project.getFullName(), -12L, 5, null);
-            Map<String, Object> backwards = getBuildLogResult(client, project.getFullName(), -8L, -5, null);
-            assertThat(toStringList(older.get("lines"))).hasSize(5);
+            long[][] windows = {{-30, 5}, {-12, 5}, {-11, 5}, {-10, 5}, {-8, -5}, {Long.MIN_VALUE, 5}};
+            List<Map<String, Object>> expected = new ArrayList<>();
+            for (long[] w : windows) {
+                expected.add(getBuildLogResult(client, project.getFullName(), w[0], (int) w[1], null));
+            }
+            assertThat(toStringList(expected.get(0).get("lines"))).hasSize(5);
+            // A skip far before line 1 must not overflow: it reads from the top.
+            assertThat(((Number) expected.get(5).get("startLine")).longValue()).isEqualTo(1L);
 
             // The max limit caps how many lines are returned, not how far from the end they may be.
             System.setProperty(maxLimit, "10");
-            assertThat(getBuildLogResult(client, project.getFullName(), -30L, 5, null))
-                    .isEqualTo(older);
-            assertThat(getBuildLogResult(client, project.getFullName(), -12L, 5, null))
-                    .isEqualTo(across);
-            assertThat(getBuildLogResult(client, project.getFullName(), -8L, -5, null))
-                    .isEqualTo(backwards);
+            assertThat(toStringList(getBuildLogResult(client, project.getFullName(), 0L, -20, null)
+                            .get("lines")))
+                    .hasSize(10);
+            for (int i = 0; i < windows.length; i++) {
+                assertThat(getBuildLogResult(client, project.getFullName(), windows[i][0], (int) windows[i][1], null))
+                        .as("skip %d limit %d", windows[i][0], windows[i][1])
+                        .isEqualTo(expected.get(i));
+            }
         } finally {
-            System.clearProperty(maxLimit);
+            if (previous == null) {
+                System.clearProperty(maxLimit);
+            } else {
+                System.setProperty(maxLimit, previous);
+            }
         }
     }
 
