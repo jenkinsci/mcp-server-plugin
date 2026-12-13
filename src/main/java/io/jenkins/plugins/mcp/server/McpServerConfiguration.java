@@ -44,12 +44,14 @@ import org.kohsuke.stapler.DataBoundSetter;
 @Slf4j
 public class McpServerConfiguration extends GlobalConfiguration {
 
+    static final int DEFAULT_MAX_INSTRUCTIONS_LENGTH = 10_000;
+
     /**
      * Longest {@code instructions} text sent to clients. Longer text is cut to this length and a
-     * warning is logged.
+     * warning is logged. A negative system property value is ignored and the default is used.
      */
-    public static final int MAX_INSTRUCTIONS_LENGTH =
-            SystemProperties.getInteger(McpServerConfiguration.class.getName() + ".maxInstructionsLength", 10_000);
+    public static final int MAX_INSTRUCTIONS_LENGTH = maxInstructionsLength(SystemProperties.getInteger(
+            McpServerConfiguration.class.getName() + ".maxInstructionsLength", DEFAULT_MAX_INSTRUCTIONS_LENGTH));
 
     private String instructions;
 
@@ -74,6 +76,19 @@ public class McpServerConfiguration extends GlobalConfiguration {
     public void setInstructions(@CheckForNull String instructions) {
         this.instructions = Util.fixEmptyAndTrim(instructions);
         save();
+    }
+
+    /** Returns {@code configured}, or the default with a warning when it is negative. */
+    static int maxInstructionsLength(int configured) {
+        if (configured < 0) {
+            log.warn(
+                    "{}.maxInstructionsLength is {}, which is negative; using {}",
+                    McpServerConfiguration.class.getName(),
+                    configured,
+                    DEFAULT_MAX_INSTRUCTIONS_LENGTH);
+            return DEFAULT_MAX_INSTRUCTIONS_LENGTH;
+        }
+        return configured;
     }
 
     /**

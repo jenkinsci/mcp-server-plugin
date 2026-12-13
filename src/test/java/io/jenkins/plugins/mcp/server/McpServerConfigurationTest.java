@@ -101,6 +101,16 @@ class McpServerConfigurationTest {
     }
 
     @Test
+    void negativeLimitFallsBackToTheDefault(JenkinsRule jenkins) {
+        assertThat(McpServerConfiguration.maxInstructionsLength(-1))
+                .isEqualTo(McpServerConfiguration.DEFAULT_MAX_INSTRUCTIONS_LENGTH);
+        assertThat(McpServerConfiguration.maxInstructionsLength(Integer.MIN_VALUE))
+                .isEqualTo(McpServerConfiguration.DEFAULT_MAX_INSTRUCTIONS_LENGTH);
+        assertThat(McpServerConfiguration.maxInstructionsLength(0)).isZero();
+        assertThat(McpServerConfiguration.maxInstructionsLength(25)).isEqualTo(25);
+    }
+
+    @Test
     void instructionsSurviveReload(JenkinsRule jenkins) {
         McpServerConfiguration.get().setInstructions(INSTRUCTIONS);
 
