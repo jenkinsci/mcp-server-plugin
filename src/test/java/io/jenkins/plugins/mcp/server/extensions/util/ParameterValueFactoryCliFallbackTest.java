@@ -26,10 +26,21 @@ package io.jenkins.plugins.mcp.server.extensions.util;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import hudson.cli.CLICommand;
+import hudson.model.ParameterDefinition;
 import hudson.model.ParameterValue;
 import hudson.model.StringParameterValue;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+import java.util.stream.Collectors;
+import net.sf.json.JSONArray;
+import net.sf.json.JSONObject;
 import org.junit.jupiter.api.Test;
+import org.kohsuke.stapler.StaplerRequest2;
 
 class ParameterValueFactoryCliFallbackTest {
 
@@ -91,5 +102,145 @@ class ParameterValueFactoryCliFallbackTest {
                 .isInstanceOfSatisfying(
                         StringParameterValue.class,
                         v -> assertThat(v.getValue()).isEqualTo("generic-default"));
+    }
+
+    @Test
+    void fallsBackToDefaultWhenCliReturnsNull() {
+        var param = new NullReturningCliParameterDefinition("NULL_CLI_PARAM");
+
+        ParameterValue value = ParameterValueFactory.createParameterValue(param, "ignored-input");
+
+        assertThat(value)
+                .isInstanceOfSatisfying(
+                        StringParameterValue.class,
+                        v -> assertThat(v.getValue()).isEqualTo("cli-null-default"));
+    }
+
+    @Test
+    void createsParameterValueViaFormFallbackForSingleString() {
+        var param = new FormOnlyParameterDefinition("ARTIFACT_VERSION", false);
+
+        ParameterValue value = ParameterValueFactory.createParameterValue(param, "1.2.3");
+
+        assertThat(value)
+                .isInstanceOfSatisfying(
+                        StringParameterValue.class,
+                        v -> assertThat(v.getValue()).isEqualTo("1.2.3"));
+    }
+
+    @Test
+    void createsParameterValueViaFormFallbackForListAndArray() {
+        var param = new FormOnlyParameterDefinition("ARTIFACT_VERSIONS", false);
+
+        ParameterValue listValue = ParameterValueFactory.createParameterValue(param, List.of("1.2.3", "1.2.4"));
+        ParameterValue arrayValue = ParameterValueFactory.createParameterValue(param, new String[] {"2.0.0", "2.0.1"});
+
+        assertThat(listValue)
+                .isInstanceOfSatisfying(
+                        StringParameterValue.class,
+                        v -> assertThat(v.getValue()).isEqualTo("1.2.3\n1.2.4"));
+        assertThat(arrayValue)
+                .isInstanceOfSatisfying(
+                        StringParameterValue.class,
+                        v -> assertThat(v.getValue()).isEqualTo("2.0.0\n2.0.1"));
+    }
+
+    @Test
+    void fallsBackToDefaultWhenFormConversionReadsRequest() {
+        var param = new FormOnlyParameterDefinition("REQUEST_DEPENDENT_PARAM", true);
+
+        ParameterValue value = ParameterValueFactory.createParameterValue(param, "1.2.3");
+
+        assertThat(value)
+                .isInstanceOfSatisfying(
+                        StringParameterValue.class,
+                        v -> assertThat(v.getValue()).isEqualTo("form-default"));
+    }
+
+    @Test
+    void doesNotLogCallerSuppliedValuesOnFallback() {
+        Logger logger = Logger.getLogger(ParameterValueFactory.class.getName());
+        List<String> warningMessages = new ArrayList<>();
+        Handler captureHandler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
+                    warningMessages.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        logger.addHandler(captureHandler);
+        try {
+            var param = new TestGenericCliParameterDefinition("SECRET_PARAM", true);
+            ParameterValueFactory.createParameterValue(param, "super-secret-caller-token");
+        } finally {
+            logger.removeHandler(captureHandler);
+        }
+
+        assertThat(warningMessages).isNotEmpty();
+        assertThat(warningMessages)
+                .allSatisfy(msg -> assertThat(msg)
+                        .doesNotContain("super-secret-caller-token")
+                        .doesNotContain("generic cli validation failed"));
+    }
+
+    private static final class NullReturningCliParameterDefinition extends ParameterDefinition {
+
+        NullReturningCliParameterDefinition(String name) {
+            super(name, "CLI parameter returning null");
+        }
+
+        @Override
+        public ParameterValue createValue(CLICommand command, String value) {
+            return null;
+        }
+
+        @Override
+        public ParameterValue getDefaultParameterValue() {
+            return new StringParameterValue(getName(), "cli-null-default");
+        }
+    }
+
+    /**
+     * Simulates form-only parameter definitions such as ArtifactRepoParamDefinition that only implement
+     * createValue(StaplerRequest2, JSONObject) and leave CLI submission unsupported.
+     */
+    private static final class FormOnlyParameterDefinition extends ParameterDefinition {
+
+        private final boolean readRequest;
+
+        FormOnlyParameterDefinition(String name, boolean readRequest) {
+            super(name, "Form-only parameter definition");
+            this.readRequest = readRequest;
+        }
+
+        @Override
+        public ParameterValue createValue(StaplerRequest2 req, JSONObject jo) {
+            if (readRequest) {
+                req.getParameter(getName());
+            }
+            String name = jo.getString("name");
+            Object raw = jo.get("value");
+            String value;
+            if (raw instanceof String s) {
+                value = s;
+            } else if (raw instanceof JSONArray arr) {
+                value = arr.stream().map(Object::toString).collect(Collectors.joining("\n"));
+            } else {
+                value = null;
+            }
+            return value != null ? new StringParameterValue(name, value) : null;
+        }
+
+        @Override
+        public ParameterValue getDefaultParameterValue() {
+            return readRequest ? new StringParameterValue(getName(), "form-default") : null;
+        }
     }
 }
