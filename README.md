@@ -37,9 +37,29 @@ The following system properties can be used to configure the MCP Server plugin:
 - allow anonymous MCP clients to skip the CSRF crumb with `io.jenkins.plugins.mcp.server.Endpoint.allowUnauthenticatedMcp=true` (default false)
 - reclaim idle Streamable HTTP sessions with `io.jenkins.plugins.mcp.server.Endpoint.sessionSweepInterval=1800` (seconds, default 1800, 0 disables)
 - customize the MCP server name reported in `serverInfo` with `io.jenkins.plugins.mcp.server.Endpoint.serverName=My Jenkins` (default `Jenkins MCP Server Plugin`)
+- longest server `instructions` text sent to clients with `io.jenkins.plugins.mcp.server.McpServerConfiguration.maxInstructionsLength=10000` (default 10,000 characters; see [Server instructions](#server-instructions))
 
 > [!WARNING]
 > `io.jenkins.plugins.mcp.server.Endpoint.allowUnauthenticatedMcp=true` weakens CSRF protection. MCP POSTs that send an `Authorization` header are exempt from the crumb, because a page on another site cannot add that header. Anonymous and session-cookie clients are not exempt unless this property is set. With it on, those POSTs rely on the Origin check, which allows a missing `Origin` and does nothing when the Jenkins root URL is unset. Leave the property `false` on any controller that browsers or anonymous users can reach. `mvn hpi:run` sets it so a local development controller accepts an MCP client without a crumb.
+
+#### Server instructions
+
+Under **Manage Jenkins > System > MCP Server**, the **Instructions** field sets the `instructions` text
+that the server returns in its `initialize` result. MCP clients may add it to the model's context, so it
+suits site-wide guidance such as which jobs to use or when a build may be started. The same field is
+available in Configuration as Code:
+
+```yaml
+unclassified:
+  mcpServer:
+    instructions: |
+      This server controls the CI Jenkins.
+      Read job and build data before you start a build.
+```
+
+When the field is empty, the `initialize` result has no `instructions` key. Text longer than
+`maxInstructionsLength` is cut to that length and a warning is logged. The servers read the value when
+they handle their first request, so a change takes effect after Jenkins restarts.
 
 #### Search pattern cost
 
