@@ -102,24 +102,28 @@ final class SseSessions implements McpServerTransportProvider {
 
     @Override
     public void setSessionFactory(McpServerSession.Factory sessionFactory) {
-        // The SDK creates the session on the thread that serves the GET, before it returns.
+        // The SDK creates the session on the thread that serves the GET, before it returns. It adds the
+        // session to its own map only after this factory returns, so the session is tracked, and can be
+        // pinged or closed, from takeCreatedSession on.
         delegate.setSessionFactory(sessionTransport -> {
             McpServerSession session = sessionFactory.create(sessionTransport);
-            Session tracked = new Session(session);
-            sessions.add(tracked);
-            created.set(tracked);
+            created.set(new Session(session));
             return session;
         });
     }
 
     /**
-     * Returns the session created by the SSE request just served on this thread, and forgets it.
+     * Returns the session created by the SSE request just served on this thread, and starts tracking it.
+     * Call it once the SDK transport has served the request, so the session is in its map.
      *
      * @return the session, or null if the request created none
      */
     Session takeCreatedSession() {
         Session session = created.get();
         created.remove();
+        if (session != null) {
+            sessions.add(session);
+        }
         return session;
     }
 
@@ -195,7 +199,12 @@ final class SseSessions implements McpServerTransportProvider {
                     continue;
                 }
                 session.pingStartedNanos = System.nanoTime();
-                session.ping = executor.submit(() -> ping(session));
+                Future<?> next = executor.submit(() -> ping(session));
+                session.ping = next;
+                // close() sets closed before it reads ping, so either it cancels this ping or this sees closed
+                if (session.closed.get()) {
+                    next.cancel(true);
+                }
             }
         } catch (RejectedExecutionException e) {
             log.debug("SSE keep-alive stopped");
