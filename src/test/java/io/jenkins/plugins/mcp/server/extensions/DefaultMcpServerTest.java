@@ -109,6 +109,28 @@ class DefaultMcpServerTest {
         return TestUtils.appendMcpClientArgs(baseArgs);
     }
 
+    @McpClientTest
+    void triggerBuildRefusesDisabledJob(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
+            throws Exception {
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "disabled-job");
+        project.setDefinition(new CpsFlowDefinition("", true));
+        project.setDisabled(true);
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            var response = client.callTool(
+                    new McpSchema.CallToolRequest("triggerBuild", Map.of("jobFullName", project.getFullName())));
+
+            jenkins.waitUntilNoActivityUpTo(MIN_1);
+            assertThat(project.getLastBuild()).isNull();
+            assertThat(response.isError()).isTrue();
+            assertThat(response.content())
+                    .first()
+                    .isInstanceOfSatisfying(
+                            McpSchema.TextContent.class,
+                            textContent -> assertThat(textContent.text()).contains("disabled-job is not buildable"));
+        }
+    }
+
     @ParameterizedTest
     @MethodSource("triggerSecurityTestParameters")
     // @DisabledOnOs(OS.WINDOWS)

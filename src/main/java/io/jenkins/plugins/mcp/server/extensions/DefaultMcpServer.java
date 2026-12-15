@@ -258,6 +258,10 @@ public class DefaultMcpServer implements McpServerExtension {
 
         if (job != null) {
             job.checkPermission(Item.BUILD);
+            // Queue#schedule2 does not check this, unlike the Build Now button and the REST API
+            if (!job.isBuildable()) {
+                throw new IllegalStateException(jobFullName + " is not buildable (it may be disabled)");
+            }
             var remoteAddr = JenkinsMcpContext.get().getHttpServletRequest().getRemoteAddr();
             List<Action> actions = new ArrayList<>();
             actions.add(createMcpCauseAction(remoteAddr));
