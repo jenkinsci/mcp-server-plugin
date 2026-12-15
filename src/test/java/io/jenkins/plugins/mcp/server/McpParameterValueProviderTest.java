@@ -34,6 +34,12 @@ import hudson.model.ParameterDefinition;
 import hudson.model.ParameterValue;
 import hudson.model.StringParameterValue;
 import io.jenkins.plugins.mcp.server.extensions.util.ParameterValueFactory;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import net.sf.json.JSONObject;
 import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.JenkinsRule;
@@ -77,6 +83,9 @@ class McpParameterValueProviderTest {
         @Override
         @CheckForNull
         public ParameterValue createValue(@NonNull ParameterDefinition parameter, @Nullable Object inputValue) {
+            if ("return-null".equals(inputValue)) {
+                return null;
+            }
             if (inputValue == null) {
                 return parameter.getDefaultParameterValue();
             }
@@ -106,5 +115,36 @@ class McpParameterValueProviderTest {
                 .isInstanceOfSatisfying(
                         StringParameterValue.class,
                         v -> assertThat(v.getValue()).isEqualTo("default-custom"));
+    }
+
+    @Test
+    void testCustomParameterValueProviderLogsWarningWhenReturningNull(JenkinsRule jenkins) {
+        Logger logger = Logger.getLogger(ParameterValueFactory.class.getName());
+        List<String> warningMessages = new ArrayList<>();
+        Handler captureHandler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
+                    warningMessages.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        logger.addHandler(captureHandler);
+        ParameterValue value;
+        try {
+            var param = new CustomTestParameterDefinition("NULL_PROVIDER_PARAM");
+            value = ParameterValueFactory.createParameterValue(param, "return-null");
+        } finally {
+            logger.removeHandler(captureHandler);
+        }
+
+        assertThat(value).isNull();
+        assertThat(warningMessages).anySatisfy(msg -> assertThat(msg).contains("NULL_PROVIDER_PARAM"));
     }
 }

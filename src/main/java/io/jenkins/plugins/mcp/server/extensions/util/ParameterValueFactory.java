@@ -91,7 +91,15 @@ public final class ParameterValueFactory {
             if (jenkins != null) {
                 for (McpParameterValueProvider provider : McpParameterValueProvider.all()) {
                     if (provider.isApplicable(param)) {
-                        return provider.createValue(param, inputValue);
+                        ParameterValue value = provider.createValue(param, inputValue);
+                        if (value == null) {
+                            log.warn(
+                                    "Parameter value provider {} returned null for parameter '{}' ({}); parameter will be omitted",
+                                    provider.getClass().getName(),
+                                    param.getName(),
+                                    param.getClass().getName());
+                        }
+                        return value;
                     }
                 }
             }
@@ -125,7 +133,7 @@ public final class ParameterValueFactory {
                     "Failed to create parameter value for '{}' ({})",
                     param != null ? param.getName() : "<null>",
                     param != null ? param.getClass().getSimpleName() : "<null>");
-            log.debug("Parameter creation exception", e);
+            log.debug("Parameter creation failed with {}", e.getClass().getName());
             return null;
         }
     }
@@ -237,7 +245,10 @@ public final class ParameterValueFactory {
                         "{} parameter '{}' rejected CLI input; falling back to default",
                         paramTypeName,
                         param.getName());
-                log.debug("CLI parameter rejection detail for '{}'", param.getName(), e.getTargetException());
+                log.debug(
+                        "CLI parameter rejection exception type for '{}': {}",
+                        param.getName(),
+                        e.getTargetException().getClass().getName());
                 return param.getDefaultParameterValue();
             }
         } catch (NoSuchMethodException e) {
@@ -247,13 +258,16 @@ public final class ParameterValueFactory {
                     param.getName());
         } catch (Exception e) {
             log.warn("Failed to create {} parameter value for '{}'", paramTypeName, param.getName());
-            log.debug("CLI parameter creation error for '{}'", param.getName(), e);
+            log.debug(
+                    "CLI parameter creation error type for '{}': {}",
+                    param.getName(),
+                    e.getClass().getName());
         }
         return param.getDefaultParameterValue();
     }
 
     /**
-     * Attempts to create a parameter value for plugin parameter types using reflection, CLI, or form submission.
+     * Attempts to create a parameter value for plugin parameter types using reflection, form submission, or CLI.
      * This allows support for custom parameter types without hardcoding them.
      */
     private static ParameterValue createPluginParameterValue(ParameterDefinition param, Object inputValue) {
@@ -264,14 +278,16 @@ public final class ParameterValueFactory {
                     return directValue;
                 }
 
-                ParameterValue cliValue = tryCliParameterValue(param, inputValue);
-                if (cliValue != null) {
-                    return cliValue;
-                }
-
+                // Prefer form conversion before CLI so comma-containing inputs (e.g. Extended Choice textbox/hidden)
+                // stay intact instead of being split on commas by CLI parsers.
                 ParameterValue formValue = tryFormParameterValue(param, inputValue);
                 if (formValue != null) {
                     return formValue;
+                }
+
+                ParameterValue cliValue = tryCliParameterValue(param, inputValue);
+                if (cliValue != null) {
+                    return cliValue;
                 }
 
                 log.warn(
@@ -298,7 +314,10 @@ public final class ParameterValueFactory {
                     "Failed to create plugin parameter value for '{}' ({})",
                     param.getName(),
                     param.getClass().getName());
-            log.debug("Plugin parameter conversion exception for '{}'", param.getName(), e);
+            log.debug(
+                    "Plugin parameter conversion exception type for '{}': {}",
+                    param.getName(),
+                    e.getClass().getName());
             return null;
         }
     }
@@ -344,7 +363,10 @@ public final class ParameterValueFactory {
                     argType.getSimpleName(),
                     param.getName(),
                     param.getClass().getName());
-            log.debug("Parameter conversion failure detail for '{}'", param.getName(), e.getTargetException());
+            log.debug(
+                    "Parameter conversion failure exception type for '{}': {}",
+                    param.getName(),
+                    e.getTargetException().getClass().getName());
             return null;
         } catch (ReflectiveOperationException e) {
             log.warn(
@@ -352,7 +374,10 @@ public final class ParameterValueFactory {
                     argType.getSimpleName(),
                     param.getName(),
                     param.getClass().getName());
-            log.debug("Reflective createValue invocation error for '{}'", param.getName(), e);
+            log.debug(
+                    "Reflective createValue invocation error type for '{}': {}",
+                    param.getName(),
+                    e.getClass().getName());
             return null;
         }
     }
@@ -372,14 +397,20 @@ public final class ParameterValueFactory {
                     "{} parameter '{}' rejected CLI input; trying fallback",
                     param.getClass().getSimpleName(),
                     param.getName());
-            log.debug("CLI parameter conversion detail for '{}'", param.getName(), e.getTargetException());
+            log.debug(
+                    "CLI parameter conversion exception type for '{}': {}",
+                    param.getName(),
+                    e.getTargetException().getClass().getName());
             return null;
         } catch (ReflectiveOperationException e) {
             log.warn(
                     "Failed to invoke CLI createValue for parameter '{}' ({})",
                     param.getName(),
                     param.getClass().getName());
-            log.debug("Reflective CLI invocation error for '{}'", param.getName(), e);
+            log.debug(
+                    "Reflective CLI invocation error type for '{}': {}",
+                    param.getName(),
+                    e.getClass().getName());
             return null;
         }
         return null;
@@ -404,12 +435,21 @@ public final class ParameterValueFactory {
                 Optional.ofNullable(Stapler.getCurrentRequest2()).orElse(UNAVAILABLE_STAPLER_REQUEST);
         try {
             return param.createValue(request, json);
-        } catch (RuntimeException | AbstractMethodError e) {
-            log.warn(
-                    "{} parameter '{}' form conversion unavailable or failed; trying default fallback",
+        } catch (AbstractMethodError e) {
+            log.debug(
+                    "{} parameter '{}' does not override form submission createValue; trying fallback",
                     param.getClass().getSimpleName(),
                     param.getName());
-            log.debug("Form parameter conversion detail for '{}'", param.getName(), e);
+            return null;
+        } catch (RuntimeException e) {
+            log.warn(
+                    "{} parameter '{}' form conversion failed; trying fallback",
+                    param.getClass().getSimpleName(),
+                    param.getName());
+            log.debug(
+                    "Form parameter conversion exception type for '{}': {}",
+                    param.getName(),
+                    e.getClass().getName());
             return null;
         }
     }

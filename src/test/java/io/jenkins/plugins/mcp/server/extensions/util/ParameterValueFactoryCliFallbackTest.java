@@ -158,6 +158,18 @@ class ParameterValueFactoryCliFallbackTest {
     }
 
     @Test
+    void preservesCommaSeparatedValuesForFormOverCliParameters() {
+        var param = new CommaSplittingCliFormParameterDefinition("TEXTBOX_PARAM");
+
+        ParameterValue value = ParameterValueFactory.createParameterValue(param, "alpha,beta");
+
+        assertThat(value)
+                .isInstanceOfSatisfying(
+                        StringParameterValue.class,
+                        v -> assertThat(v.getValue()).isEqualTo("alpha,beta"));
+    }
+
+    @Test
     void doesNotLogCallerSuppliedValuesOnFallback() {
         Logger logger = Logger.getLogger(ParameterValueFactory.class.getName());
         List<String> warningMessages = new ArrayList<>();
@@ -241,6 +253,31 @@ class ParameterValueFactoryCliFallbackTest {
         @Override
         public ParameterValue getDefaultParameterValue() {
             return readRequest ? new StringParameterValue(getName(), "form-default") : null;
+        }
+    }
+
+    /**
+     * Simulates Extended Choice PT_TEXTBOX / PT_HIDDEN behavior where CLI splits values on commas and keeps only the
+     * first token, whereas form JSON conversion preserves the full raw string.
+     */
+    private static final class CommaSplittingCliFormParameterDefinition extends ParameterDefinition {
+
+        CommaSplittingCliFormParameterDefinition(String name) {
+            super(name, "Comma-splitting CLI vs full-string form parameter");
+        }
+
+        @Override
+        public ParameterValue createValue(CLICommand command, String value) {
+            if (value == null) {
+                return null;
+            }
+            String[] split = value.split(",");
+            return new StringParameterValue(getName(), split[0]);
+        }
+
+        @Override
+        public ParameterValue createValue(StaplerRequest2 req, JSONObject jo) {
+            return new StringParameterValue(jo.getString("name"), jo.getString("value"));
         }
     }
 }
