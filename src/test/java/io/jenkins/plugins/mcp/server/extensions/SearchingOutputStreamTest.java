@@ -6,10 +6,29 @@ import static org.assertj.core.api.Assertions.*;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class SearchingOutputStreamTest {
+
+    @Test
+    void stopsWhenOutOfTimeAndKeepsTheMatchesSoFar() throws Exception {
+        SearchingOutputStream sos = new SearchingOutputStream("test", false, false, 10, 0);
+        sos.stopAfter(Duration.ofSeconds(1));
+        sos.write("test 1\n".getBytes(StandardCharsets.UTF_8));
+        assertThat(sos.timedOut).isFalse();
+
+        Thread.sleep(1100);
+        assertThatThrownBy(() -> sos.write("test 2\n".getBytes(StandardCharsets.UTF_8)))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(sos.timedOut).isTrue();
+        assertThat(sos.getMatches())
+                .extracting(BuildLogsExtension.SearchMatch::getMatchedLine)
+                .containsExactly("test 1");
+        // Closing after a timeout must not scan or throw again.
+        sos.close();
+    }
 
     @Test
     void testSimpleStringMatch() throws IOException {
