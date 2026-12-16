@@ -46,6 +46,7 @@ The following system properties can be used to configure the MCP Server plugin:
 - allow anonymous MCP clients to skip the CSRF crumb with `io.jenkins.plugins.mcp.server.Endpoint.allowUnauthenticatedMcp=true` (default false)
 - reclaim idle Streamable HTTP sessions with `io.jenkins.plugins.mcp.server.Endpoint.sessionSweepInterval=1800` (seconds, default 1800, 0 disables)
 - customize the MCP server name reported in `serverInfo` with `io.jenkins.plugins.mcp.server.Endpoint.serverName=My Jenkins` (default `Jenkins MCP Server Plugin`)
+- force [read-only mode](#read-only-mode) on with `io.jenkins.plugins.mcp.server.Endpoint.readOnly=true` (default false)
 - longest server `instructions` text sent to clients with `io.jenkins.plugins.mcp.server.McpServerConfiguration.maxInstructionsLength=10000` (default 10,000 characters; see [Server instructions](#server-instructions))
 
 > [!WARNING]
@@ -69,6 +70,46 @@ unclassified:
 When the field is empty, the `initialize` result has no `instructions` key. Text longer than
 `maxInstructionsLength` is cut to that length and a warning is logged. The servers read the value when
 they handle their first request, so a change takes effect after Jenkins restarts.
+
+#### Read-only mode
+
+Read-only mode keeps AI agents from changing Jenkins through MCP tools, even when the user behind their
+API token has the permissions to do so. While it is on, MCP clients only see, and can only call, tools
+whose `readOnlyHint` is `true`. Every other tool is hidden from `tools/list`, and a `tools/call` for it
+is refused without running the tool: clients on protocol versions before 2026-07-28 get an error result
+that says read-only mode is on, 2026-07-28 clients get an "Unknown tool" error, as for any hidden tool. Among the built-in tools, read-only mode turns off
+`triggerBuild`, `cancelBuild`, `rebuildBuild`, `replayBuild`, `updateBuild`, `createPipeline` and
+`scanMultibranchPipeline`.
+
+Turn it on under **Manage Jenkins > System > MCP Server** with the **Read-only mode** checkbox, or in
+Configuration as Code:
+
+```yaml
+unclassified:
+  mcpServer:
+    readOnly: true
+```
+
+On a locked-down controller, start Jenkins with
+`-Dio.jenkins.plugins.mcp.server.Endpoint.readOnly=true`. The system property forces read-only mode on,
+whatever the checkbox says, and the configuration page says so. It cannot turn read-only mode off: when
+the property is not set, the checkbox decides.
+
+How it works:
+
+- It applies to every endpoint: Streamable HTTP, SSE and stateless, including 2026-07-28 clients.
+- It applies to tools from other plugins too. A tool counts as read-only only when it declares so: a
+  `@Tool` method with `annotations = @Tool.Annotations(readOnlyHint = true)`, or a programmatic tool from
+  `getSyncTools()` whose `ToolAnnotations` has `readOnlyHint` set to `true`. A tool without that hint is
+  treated as one that changes Jenkins.
+- When a tool [overrides](#overriding-a-built-in-tool) another, the winning tool's own annotation counts.
+- Permissions still apply on top: read-only mode only hides tools, it never makes extra tools available.
+- It covers tools only. Prompts and resources that other plugins contribute are not filtered, since MCP
+  treats reading them as free of side effects.
+- Switching it takes effect on the next request, without a restart. Connected SSE and Streamable HTTP
+  sessions get a `notifications/tools/list_changed`, so clients that honor it list the tools again. A
+  client that ignores it keeps showing its old list until it lists the tools again; calls to hidden
+  tools are refused meanwhile. Changing the system property at runtime sends no notification.
 
 #### Search pattern cost
 
@@ -452,6 +493,7 @@ The plugin provides the following built-in tools for interacting with Jenkins:
 - `createPipeline`: Create a new sandboxed Jenkins pipeline job (requires the Pipeline: Job and Pipeline: Groovy plugins). Required parameters: `jobName` (name or full path of the pipeline) and `pipelineScript` (Jenkins pipeline script). Parent folders must already exist. If a job with the provided name already exists, an error is returned.
 - `getJob`: Get a Jenkins job by its full path.
 - `getJobs`: Get a paginated list of Jenkins jobs, sorted by name.
+- `scanMultibranchPipeline`: Trigger branch indexing (a scan) of a Multibranch Pipeline or Organization Folder to discover new branches and pull requests, like *Scan Multibranch Pipeline Now* in the UI (requires the Branch API plugin and the Item/Build permission on the folder). Required parameter: `jobFullName`. Returns whether a scan was scheduled, a message (for example when indexing is already queued or running), the scan URL and the queue item id.
 - `triggerBuild`: Trigger a build of a job.
   This tool supports parameterized builds. You can provide parameters as a JSON object where each key is the parameter name. For example:
 
@@ -582,6 +624,24 @@ public String myCustomTool(
 ```
 
 Invalid JSON, or a value that isn't a JSON object or boolean, fails fast when the tool is registered.
+
+#### Declaring read-only tools
+
+When an administrator turns on [read-only mode](#read-only-mode), only tools that declare that they do
+not change Jenkins stay available. Mark every such tool:
+
+```java
+@Tool(
+        description = "Get a job's health report",
+        annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false))
+public HealthReport getJobHealth(@ToolParam(description = "Job full name") String jobFullName) {
+    // ...
+}
+```
+
+A tool without `readOnlyHint = true` is treated as one that changes Jenkins and is hidden in read-only
+mode. For programmatic tools from `getSyncTools()`, set `readOnlyHint` to `true` in the tool's
+`McpSchema.ToolAnnotations`.
 
 #### Restricting a tool by permission
 

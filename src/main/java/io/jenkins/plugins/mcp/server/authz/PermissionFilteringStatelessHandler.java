@@ -27,6 +27,7 @@
 package io.jenkins.plugins.mcp.server.authz;
 
 import hudson.security.Permission;
+import io.jenkins.plugins.mcp.server.tool.ToolAccessPolicy;
 import io.jenkins.plugins.mcp.server.tool.ToolListFilter;
 import io.jenkins.plugins.mcp.server.tool.ToolPermissions;
 import io.modelcontextprotocol.common.McpTransportContext;
@@ -46,12 +47,18 @@ public class PermissionFilteringStatelessHandler implements McpStatelessServerHa
     private static final String TOOLS_LIST = "tools/list";
 
     private final McpStatelessServerHandler delegate;
-    private final Map<String, List<Permission>> toolPermissions;
+    private final ToolAccessPolicy policy;
 
+    /** @deprecated Use {@link #PermissionFilteringStatelessHandler(McpStatelessServerHandler, ToolAccessPolicy)}; this one ignores read-only mode. */
+    @Deprecated
     public PermissionFilteringStatelessHandler(
             McpStatelessServerHandler delegate, Map<String, List<Permission>> toolPermissions) {
+        this(delegate, ToolAccessPolicy.permissionsOnly(toolPermissions));
+    }
+
+    public PermissionFilteringStatelessHandler(McpStatelessServerHandler delegate, ToolAccessPolicy policy) {
         this.delegate = delegate;
-        this.toolPermissions = toolPermissions;
+        this.policy = policy;
     }
 
     @Override
@@ -62,7 +69,7 @@ public class PermissionFilteringStatelessHandler implements McpStatelessServerHa
             return response;
         }
         Authentication auth = ToolPermissions.authenticationOf(transportContext);
-        return response.map(r -> ToolListFilter.filter(r, auth, toolPermissions));
+        return response.map(r -> ToolListFilter.filter(r, auth, policy));
     }
 
     @Override

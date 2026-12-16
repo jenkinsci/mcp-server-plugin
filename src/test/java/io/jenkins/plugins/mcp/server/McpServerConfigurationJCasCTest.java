@@ -81,4 +81,36 @@ class McpServerConfigurationJCasCTest {
             assertThat(toYamlString(node)).doesNotContain("instructions");
         }
     }
+
+    @Test
+    @ConfiguredWithCode("configuration-as-code-read-only.yml")
+    void importsReadOnly(JenkinsConfiguredWithCodeRule jenkins) throws Exception {
+        assertThat(McpServerConfiguration.get().isReadOnly()).isTrue();
+        assertThat(McpServerConfiguration.isReadOnlyModeEnabled()).isTrue();
+
+        try (var client = new StatelessMcpTestClient(jenkins)) {
+            assertThat(client.listTools().tools())
+                    .extracting(tool -> tool.name())
+                    .contains("getJob")
+                    .doesNotContain("triggerBuild");
+        }
+    }
+
+    @Test
+    @ConfiguredWithCode("configuration-as-code-read-only.yml")
+    void exportsReadOnly(JenkinsConfiguredWithCodeRule jenkins) throws Exception {
+        ConfigurationContext context = new ConfigurationContext(ConfiguratorRegistry.get());
+        CNode node = getUnclassifiedRoot(context).get("mcpServer");
+
+        String exported = toYamlString(node);
+        String expected = toStringFromYamlFile(this, "configuration-as-code-read-only-expected.yml");
+        assertThat(exported).isEqualTo(expected);
+    }
+
+    @Test
+    @ConfiguredWithCode("configuration-as-code.yml")
+    void readOnlyIsOffByDefault(JenkinsConfiguredWithCodeRule jenkins) {
+        assertThat(McpServerConfiguration.get().isReadOnly()).isFalse();
+        assertThat(McpServerConfiguration.isReadOnlyModeEnabled()).isFalse();
+    }
 }

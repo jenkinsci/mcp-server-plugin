@@ -4,5 +4,15 @@
     <f:entry title="${%Instructions}" field="instructions">
       <f:textarea/>
     </f:entry>
+    <f:entry field="readOnly">
+      <f:checkbox title="${%Read-only mode}"/>
+    </f:entry>
+    <j:if test="${descriptor.readOnlyForcedBySystemProperty}">
+      <f:entry>
+        <div class="jenkins-alert jenkins-alert-info">
+          ${%forcedBySystemProperty}
+        </div>
+      </f:entry>
+    </j:if>
   </f:section>
 </j:jelly>

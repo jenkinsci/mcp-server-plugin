@@ -1,3 +1,4 @@
 instructions: |-
   This server controls the CI Jenkins.
   Read job and build data before you start a build.
+readOnly: false

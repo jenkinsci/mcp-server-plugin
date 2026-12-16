@@ -27,6 +27,7 @@
 package io.jenkins.plugins.mcp.server.authz;
 
 import hudson.security.Permission;
+import io.jenkins.plugins.mcp.server.tool.ToolAccessPolicy;
 import io.modelcontextprotocol.spec.McpServerSession;
 import io.modelcontextprotocol.spec.McpServerTransportProvider;
 import java.util.List;
@@ -41,18 +42,24 @@ import reactor.core.publisher.Mono;
 public class PermissionFilteringServerTransportProvider implements McpServerTransportProvider {
 
     private final McpServerTransportProvider delegate;
-    private final Map<String, List<Permission>> toolPermissions;
+    private final ToolAccessPolicy policy;
 
+    /** @deprecated Use {@link #PermissionFilteringServerTransportProvider(McpServerTransportProvider, ToolAccessPolicy)}; this one ignores read-only mode. */
+    @Deprecated
     public PermissionFilteringServerTransportProvider(
             McpServerTransportProvider delegate, Map<String, List<Permission>> toolPermissions) {
+        this(delegate, ToolAccessPolicy.permissionsOnly(toolPermissions));
+    }
+
+    public PermissionFilteringServerTransportProvider(McpServerTransportProvider delegate, ToolAccessPolicy policy) {
         this.delegate = delegate;
-        this.toolPermissions = toolPermissions;
+        this.policy = policy;
     }
 
     @Override
     public void setSessionFactory(McpServerSession.Factory sessionFactory) {
         delegate.setSessionFactory(sessionTransport ->
-                sessionFactory.create(new PermissionFilteringServerTransport(sessionTransport, toolPermissions)));
+                sessionFactory.create(new PermissionFilteringServerTransport(sessionTransport, policy)));
     }
 
     @Override

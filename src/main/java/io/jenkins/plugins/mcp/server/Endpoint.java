@@ -26,10 +26,12 @@
 
 package io.jenkins.plugins.mcp.server;
 
+import edu.umd.cs.findbugs.annotations.CheckForNull;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import hudson.Extension;
 import hudson.ExtensionComponent;
+import hudson.ExtensionList;
 import hudson.PluginWrapper;
 import hudson.init.Terminator;
 import hudson.model.UnprotectedRootAction;
@@ -41,6 +43,7 @@ import io.jenkins.plugins.mcp.server.authz.PermissionFilteringStatelessTransport
 import io.jenkins.plugins.mcp.server.authz.ToolListFilteringHttpServletResponse;
 import io.jenkins.plugins.mcp.server.tool.LenientJsonSchemaValidator;
 import io.jenkins.plugins.mcp.server.tool.McpToolWrapper;
+import io.jenkins.plugins.mcp.server.tool.ToolAccessPolicy;
 import io.jenkins.plugins.mcp.server.tool.ToolPermissions;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper;
@@ -49,6 +52,7 @@ import io.modelcontextprotocol.modern.server.transport.HttpServletMcpTransport;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpServerFeatures;
 import io.modelcontextprotocol.server.McpStatelessServerFeatures;
+import io.modelcontextprotocol.server.McpSyncServer;
 import io.modelcontextprotocol.server.McpTransportContextExtractor;
 import io.modelcontextprotocol.server.transport.HttpServletSseServerTransportProvider;
 import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransport;
@@ -70,6 +74,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -215,6 +220,15 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
     public static boolean DISABLE_MCP_STREAMABLE =
             SystemProperties.getBoolean(Endpoint.class.getName() + ".disableMcpStreamable", false);
 
+    /**
+     * Forces read-only mode on: MCP clients only see and can only call tools whose {@code readOnlyHint}
+     * is {@code true}. Default is false, in which case the "Read-only mode" setting of the MCP server
+     * configuration decides. Set {@code io.jenkins.plugins.mcp.server.Endpoint.readOnly=true} to lock
+     * read-only mode on regardless of that setting. See {@link McpServerConfiguration#isReadOnlyModeEnabled()}.
+     */
+    @SuppressFBWarnings(value = "MS_SHOULD_BE_FINAL", justification = "Accessible via System Groovy Scripts")
+    public static boolean READ_ONLY = SystemProperties.getBoolean(Endpoint.class.getName() + ".readOnly", false);
+
     // Versions that start with initialize
     private static final Set<String> LEGACY_PROTOCOL_VERSIONS = Set.of(
             ProtocolVersions.MCP_2024_11_05,
@@ -269,7 +283,8 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
      */
     private final JsonMapper objectMapper = new JsonMapper();
 
-    private Map<String, List<Permission>> toolPermissions = Map.of();
+    private ToolAccessPolicy toolAccessPolicy =
+            new ToolAccessPolicy(Map.of(), Set.of(), McpServerConfiguration::isReadOnlyModeEnabled);
 
     /**
      * Package hosting the built-in tool extensions shipped with this plugin.
@@ -304,6 +319,9 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
     SseSessions sseSessions;
     HttpServletStreamableServerTransportProvider httpServletStreamableServerTransportProvider;
     HttpServletStatelessServerTransport httpServletStatelessServerTransport;
+    // Kept so a read-only mode switch can send notifications/tools/list_changed to their sessions.
+    private volatile McpSyncServer sseServer;
+    private volatile McpSyncServer streamableServer;
     // 2026-07-28 transports, one per endpoint that serves both eras
     HttpServletMcpTransport modernStreamableTransport;
     HttpServletMcpTransport modernStatelessTransport;
@@ -408,7 +426,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             var extensions = McpServerExtension.all();
 
             var resolvedTools = resolveTools(extensions.getComponents());
-            this.toolPermissions = buildToolPermissions(resolvedTools);
+            this.toolAccessPolicy = buildToolAccessPolicy(resolvedTools);
 
             var prompts = extensions.stream()
                     .map(McpServerExtension::getSyncPrompts)
@@ -469,7 +487,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                     statelessTools,
                     statelessPrompts,
                     statelessResources,
-                    toolPermissions,
+                    toolAccessPolicy,
                     serverName,
                     pluginVersion,
                     instructions);
@@ -546,18 +564,135 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
     }
 
     /**
-     * Maps each tool name to its {@code @Tool(permissions = ...)}. Programmatic tools have no annotation
+     * Builds the visibility rules for the resolved tools.
+     *
+     * <p>Each tool name maps to its {@code @Tool(permissions = ...)}. Programmatic tools have no annotation
      * and map to an empty list, so {@code tools/list} still shows them. Calling one restores the captured
      * caller and requires {@link Jenkins#READ}; see {@link #secureSyncTool}. An unknown permission id
      * fails fast at startup.
+     *
+     * <p>A tool stays available in read-only mode only when its effective {@code readOnlyHint} is
+     * {@code true}; see {@link #isReadOnlyTool}. Only resolution winners are passed in, so an override is
+     * judged by its own annotation, not by the tool it replaces.
      */
-    private static Map<String, List<Permission>> buildToolPermissions(List<ToolCandidate> resolvedTools) {
+    private static ToolAccessPolicy buildToolAccessPolicy(List<ToolCandidate> resolvedTools) {
         Map<String, List<Permission>> permissions = new HashMap<>();
+        Set<String> readOnlyTools = new HashSet<>();
         for (ToolCandidate candidate : resolvedTools) {
             Tool tool = candidate.method() != null ? candidate.method().getAnnotation(Tool.class) : null;
             permissions.put(candidate.name(), ToolPermissions.resolve(tool != null ? tool.permissions() : null));
+            if (isReadOnlyTool(candidate)) {
+                readOnlyTools.add(candidate.name());
+            }
         }
-        return permissions;
+        log.info(
+                "MCP read-only mode is {}: {} read-only tools stay available, {} other tools are hidden while it is on",
+                McpServerConfiguration.isReadOnlyModeEnabled() ? "on" : "off",
+                readOnlyTools.size(),
+                resolvedTools.size() - readOnlyTools.size());
+        return new ToolAccessPolicy(permissions, readOnlyTools, McpServerConfiguration::isReadOnlyModeEnabled);
+    }
+
+    /**
+     * Whether a tool declares that it does not change Jenkins. For a {@code @Tool} method that is
+     * {@code annotations = @Tool.Annotations(readOnlyHint = true)}; for a programmatic tool, a
+     * {@code readOnlyHint} of {@code true} in its {@link McpSchema.ToolAnnotations}. A tool without that
+     * hint, or without a tool definition at all, is treated as one that changes Jenkins.
+     */
+    static boolean isReadOnlyTool(ToolCandidate candidate) {
+        if (candidate.method() != null) {
+            Tool tool = candidate.method().getAnnotation(Tool.class);
+            return tool != null && tool.annotations().readOnlyHint();
+        }
+        if (candidate.spec() == null || candidate.spec().tool() == null) {
+            return false;
+        }
+        McpSchema.ToolAnnotations annotations = candidate.spec().tool().annotations();
+        return annotations != null && Boolean.TRUE.equals(annotations.readOnlyHint());
+    }
+
+    /**
+     * The result of a call refused because read-only mode is on. The refusal goes through the same
+     * {@link Jenkins#READ} check as a tool call, so a caller who may not use the server gets the usual
+     * access-denied result and does not learn that read-only mode is on.
+     */
+    private static McpSchema.CallToolResult readOnlyModeRefusal(
+            @CheckForNull McpTransportContext context, String toolName) {
+        return McpToolWrapper.callWithCapturedAuth(
+                context,
+                () -> McpSchema.CallToolResult.builder()
+                        .isError(true)
+                        .addTextContent(
+                                "Tool '" + toolName + "' is not available: the Jenkins MCP server is in read-only mode")
+                        .build());
+    }
+
+    /**
+     * Refuses calls to a tool that is not read-only while read-only mode is on. {@code tools/list} hides
+     * such tools already, this also stops clients that call a tool by name. Read-only tools are returned
+     * unchanged. The {@link McpSchema.Tool} is kept as is, because {@link LenientJsonSchemaValidator}
+     * finds input schemas by identity.
+     */
+    McpServerFeatures.SyncToolSpecification guardReadOnly(McpServerFeatures.SyncToolSpecification spec) {
+        String name = spec.tool().name();
+        if (toolAccessPolicy.isReadOnlyTool(name)) {
+            return spec;
+        }
+        ToolAccessPolicy policy = toolAccessPolicy;
+        return McpServerFeatures.SyncToolSpecification.builder()
+                .tool(spec.tool())
+                .callHandler((exchange, request) -> policy.isBlockedByReadOnlyMode(name)
+                        ? readOnlyModeRefusal(exchange == null ? null : exchange.transportContext(), name)
+                        : spec.callHandler().apply(exchange, request))
+                .build();
+    }
+
+    /** Same as {@link #guardReadOnly(McpServerFeatures.SyncToolSpecification)}, for stateless tools. */
+    McpStatelessServerFeatures.SyncToolSpecification guardReadOnly(
+            McpStatelessServerFeatures.SyncToolSpecification spec) {
+        String name = spec.tool().name();
+        if (toolAccessPolicy.isReadOnlyTool(name)) {
+            return spec;
+        }
+        ToolAccessPolicy policy = toolAccessPolicy;
+        return McpStatelessServerFeatures.SyncToolSpecification.builder()
+                .tool(spec.tool())
+                .callHandler((context, request) -> policy.isBlockedByReadOnlyMode(name)
+                        ? readOnlyModeRefusal(context, name)
+                        : spec.callHandler().apply(context, request))
+                .build();
+    }
+
+    /**
+     * Tells the connected SSE and Streamable HTTP sessions that the tool list changed, so clients that
+     * honor {@code listChanged} list the tools again. Called when read-only mode is switched; 2026-07-28
+     * clients need no notice, since their tool list is never cached. Does nothing before the first MCP
+     * request has built the servers. Sends asynchronously, so saving the configuration never waits on a
+     * slow or gone client.
+     */
+    static void notifyToolsListChanged() {
+        ExtensionList<Endpoint> endpoints;
+        try {
+            endpoints = ExtensionList.lookup(Endpoint.class);
+        } catch (RuntimeException e) {
+            log.debug("Cannot look up the MCP endpoint to send notifications/tools/list_changed", e);
+            return;
+        }
+        for (Endpoint endpoint : endpoints) {
+            endpoint.notifySessionsToolsListChanged();
+        }
+    }
+
+    private void notifySessionsToolsListChanged() {
+        for (McpSyncServer server : new McpSyncServer[] {sseServer, streamableServer}) {
+            if (server != null) {
+                server.getAsyncServer()
+                        .notifyToolsListChanged()
+                        .subscribe(
+                                null,
+                                e -> log.debug("Failed to send notifications/tools/list_changed to MCP clients", e));
+            }
+        }
     }
 
     private ToolCandidate selectToolWinner(String name, List<ToolCandidate> candidates) {
@@ -665,6 +800,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .map(candidate -> candidate.method() != null
                         ? candidate.newWrapper(objectMapper).asSyncToolSpecification()
                         : secureSyncTool(candidate.spec()))
+                .map(this::guardReadOnly)
                 .toList();
         var sessionValidator = new LenientJsonSchemaValidator(
                 new DefaultJsonSchemaValidator(objectMapper),
@@ -687,8 +823,8 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             sseSessions.startKeepAlive(interval, interval);
         }
 
-        io.modelcontextprotocol.server.McpServer.sync(
-                        new PermissionFilteringServerTransportProvider(sseSessions, toolPermissions))
+        sseServer = io.modelcontextprotocol.server.McpServer.sync(
+                        new PermissionFilteringServerTransportProvider(sseSessions, toolAccessPolicy))
                 .serverInfo(pluginName, pluginVersion)
                 .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
@@ -707,7 +843,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .sessionSweepInterval(SESSION_SWEEP_INTERVAL > 0 ? Duration.ofSeconds(SESSION_SWEEP_INTERVAL) : null)
                 .build();
 
-        io.modelcontextprotocol.server.McpServer.sync(httpServletStreamableServerTransportProvider)
+        streamableServer = io.modelcontextprotocol.server.McpServer.sync(httpServletStreamableServerTransportProvider)
                 .serverInfo(pluginName, pluginVersion)
                 .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
@@ -753,7 +889,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .contextExtractor(createExtractor())
                 .build();
 
-        McpServer.sync(new PermissionFilteringStatelessTransport(httpServletStatelessServerTransport, toolPermissions))
+        McpServer.sync(new PermissionFilteringStatelessTransport(httpServletStatelessServerTransport, toolAccessPolicy))
                 .serverInfo(pluginName, pluginVersion)
                 .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
@@ -771,6 +907,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .map(candidate -> candidate.method() != null
                         ? candidate.newWrapper(objectMapper).asStatelessSyncToolSpecification()
                         : convertToolToStateless(candidate.spec()))
+                .map(this::guardReadOnly)
                 .toList();
     }
 
@@ -927,7 +1064,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 handleMessage(
                         req,
                         new ToolListFilteringHttpServletResponse(
-                                resp, Jenkins.getAuthentication2(), toolPermissions, objectMapper),
+                                resp, Jenkins.getAuthentication2(), toolAccessPolicy, objectMapper),
                         httpServletStreamableServerTransportProvider);
             } else {
                 handleMessage(req, resp, httpServletStreamableServerTransportProvider);

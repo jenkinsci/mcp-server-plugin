@@ -49,11 +49,14 @@ public class JenkinsStreamableMcpClientBuilder extends JenkinsMcpClientBuilder.A
         }
         var transport = builder.build();
 
-        var client = McpClient.sync(transport)
+        var spec = McpClient.sync(transport)
                 .requestTimeout(Duration.ofSeconds(requestTimeoutSeconds))
                 .initializationTimeout(Duration.ofSeconds(initializationTimeoutSeconds))
-                .capabilities(McpSchema.ClientCapabilities.builder().build())
-                .build();
+                .capabilities(McpSchema.ClientCapabilities.builder().build());
+        if (toolsChangeConsumer != null) {
+            spec = spec.toolsChangeConsumer(toolsChangeConsumer);
+        }
+        var client = spec.build();
         client.initialize();
         return client;
     }
