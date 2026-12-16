@@ -77,7 +77,10 @@ public class EndPointTest {
                             "getSystemLog",
                             "getLogRecorders",
                             "cancelBuild",
-                            "scanMultibranchPipeline");
+                            "scanMultibranchPipeline",
+                            "getAgent",
+                            "agentStatus",
+                            "listAgentNames");
         }
     }
 
