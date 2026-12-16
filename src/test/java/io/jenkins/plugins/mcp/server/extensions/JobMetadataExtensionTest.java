@@ -28,6 +28,7 @@ package io.jenkins.plugins.mcp.server.extensions;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 
 import com.jayway.jsonpath.JsonPath;
 import hudson.ExtensionList;
@@ -40,6 +41,7 @@ import io.modelcontextprotocol.spec.McpSchema;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import jenkins.model.Jenkins;
 import org.junit.jupiter.api.Test;
@@ -47,6 +49,7 @@ import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.MockAuthorizationStrategy;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.springframework.security.access.AccessDeniedException;
+import tools.jackson.databind.json.JsonMapper;
 
 @WithJenkins
 class JobMetadataExtensionTest {
@@ -153,6 +156,17 @@ class JobMetadataExtensionTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> extension.updateJobMetadata("job", "", "new", null, false, null))
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> extension.updateJobMetadata("job", null, "new", null, false, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("expectedRevision is required");
+        for (String name : new String[] {null, "", " "}) {
+            assertThatThrownBy(() -> extension.getJobMetadata(name))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("jobFullName is required");
+        }
+        assertThatThrownBy(() -> extension.revertJobMetadata("job", null, true, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Invalid metadata change ID");
         assertThatThrownBy(() -> extension.getJobMetadata("missing")).isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -287,9 +301,41 @@ class JobMetadataExtensionTest {
     private static class FailingProject extends hudson.model.FreeStyleProject {
         transient boolean failNextSave;
         transient String descriptionOnFailure;
+        transient boolean failNextDisplayName;
+        transient boolean failNextDescription;
+        transient Runnable beforeRootDirAccess;
+        transient Runnable afterSuccessfulSave;
 
         FailingProject(Jenkins parent, String name) {
             super(parent, name);
+        }
+
+        @Override
+        public java.io.File getRootDir() {
+            if (beforeRootDirAccess != null) {
+                Runnable action = beforeRootDirAccess;
+                beforeRootDirAccess = null;
+                action.run();
+            }
+            return super.getRootDir();
+        }
+
+        @Override
+        public void setDisplayNameOrNull(String displayName) throws java.io.IOException {
+            if (failNextDisplayName) {
+                failNextDisplayName = false;
+                throw new IllegalStateException("simulated display name failure");
+            }
+            super.setDisplayNameOrNull(displayName);
+        }
+
+        @Override
+        public void setDescription(String description) throws java.io.IOException {
+            if (failNextDescription) {
+                failNextDescription = false;
+                throw new java.io.IOException("simulated description failure");
+            }
+            super.setDescription(description);
         }
 
         @Override
@@ -302,7 +348,184 @@ class JobMetadataExtensionTest {
                 throw new java.io.IOException("simulated save failure");
             }
             super.save();
+            if (afterSuccessfulSave != null && !hudson.BulkChange.contains(this)) {
+                Runnable action = afterSuccessfulSave;
+                afterSuccessfulSave = null;
+                action.run();
+            }
         }
+    }
+
+    @Test
+    void rejectsSymbolicLinkHistoryWithoutWritingToItsTarget(JenkinsRule jenkins) throws Exception {
+        var job = jenkins.createFreeStyleProject("job");
+        var extension = ExtensionList.lookupSingleton(JobMetadataExtension.class);
+        var before = extension.getJobMetadata("job");
+        var preview = extension.updateJobMetadata("job", before.revision(), "Friendly", null, true, null);
+        var target = Files.createDirectory(jenkins.jenkins.getRootDir().toPath().resolve("history-target"));
+        var directory = job.getRootDir().toPath().resolve("mcp-job-metadata");
+        org.junit.jupiter.api.Assumptions.assumeTrue(!hudson.Functions.isWindows(), "Requires symbolic link support");
+        Files.createSymbolicLink(directory, target);
+
+        assertThatThrownBy(() -> extension.updateJobMetadata(
+                        "job", before.revision(), "Friendly", null, false, preview.confirmationToken()))
+                .isInstanceOf(java.io.IOException.class)
+                .hasMessageContaining("must not be a symbolic link");
+        assertThatThrownBy(() -> extension.getJobMetadataChanges("job"))
+                .isInstanceOf(java.io.IOException.class)
+                .hasMessageContaining("must not be a symbolic link");
+        assertThat(extension.getJobMetadata("job")).isEqualTo(before);
+        try (var entries = Files.list(target)) {
+            assertThat(entries).isEmpty();
+        }
+        Files.delete(directory);
+    }
+
+    @Test
+    void rejectsMalformedAndTamperedRollbackRecordsWithoutMutation(JenkinsRule jenkins) throws Exception {
+        var job = jenkins.createFreeStyleProject("job");
+        var extension = ExtensionList.lookupSingleton(JobMetadataExtension.class);
+        var applied = apply(extension, "job", extension.getJobMetadata("job").revision(), "Friendly", null);
+        var file = job.getRootDir().toPath().resolve("mcp-job-metadata").resolve(applied.changeId() + ".json");
+        Files.writeString(file, "{broken");
+        assertThatThrownBy(() -> extension.revertJobMetadata("job", applied.changeId(), true, null))
+                .isInstanceOf(java.io.IOException.class)
+                .hasMessageContaining("Unreadable metadata rollback record");
+
+        var invalidRevision = new JobMetadataExtension.JobMetadata(
+                "job", applied.after().displayName(), applied.after().description(), "invalid");
+        var mapper = JsonMapper.builder().build();
+        for (String json : List.of(
+                "null",
+                mapper.writeValueAsString(new JobMetadataExtension.SavedChange(
+                        "wrong-id", "author", null, applied.before(), applied.after())),
+                mapper.writeValueAsString(new JobMetadataExtension.SavedChange(
+                        applied.changeId(), "author", null, null, applied.after())),
+                mapper.writeValueAsString(new JobMetadataExtension.SavedChange(
+                        applied.changeId(), "author", null, applied.before(), null)),
+                mapper.writeValueAsString(new JobMetadataExtension.SavedChange(
+                        applied.changeId(), "author", null, invalidRevision, applied.after())),
+                mapper.writeValueAsString(new JobMetadataExtension.SavedChange(
+                        applied.changeId(), "author", null, applied.before(), invalidRevision)))) {
+            Files.writeString(file, json);
+            assertThatThrownBy(() -> extension.revertJobMetadata("job", applied.changeId(), true, null))
+                    .isInstanceOf(java.io.IOException.class)
+                    .hasMessageContaining("Invalid metadata rollback record");
+            assertThat(extension.getJobMetadata("job")).isEqualTo(applied.after());
+        }
+    }
+
+    @Test
+    void refusesMetadataDriftWhileSavingBackup(JenkinsRule jenkins) throws Exception {
+        var job = new FailingProject(jenkins.jenkins, "job");
+        jenkins.jenkins.add(job, "job");
+        job.save();
+        var extension = ExtensionList.lookupSingleton(JobMetadataExtension.class);
+        var before = extension.getJobMetadata("job");
+        var preview = extension.updateJobMetadata("job", before.revision(), "Friendly", null, true, null);
+        job.beforeRootDirAccess = () -> assertDoesNotThrow(() -> job.setDisplayNameOrNull("external edit"));
+
+        assertThatThrownBy(() -> extension.updateJobMetadata(
+                        "job", before.revision(), "Friendly", null, false, preview.confirmationToken()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("refusing to write");
+        job.getConfigFile().unmarshal(job);
+        assertThat(job.getDisplayNameOrNull()).isEqualTo("external edit");
+        assertThat(extension.getJobMetadataChanges("job")).singleElement().satisfies(saved -> {
+            assertThat(saved.before()).isEqualTo(before);
+            assertThat(saved.after()).isEqualTo(preview.after());
+        });
+    }
+
+    @Test
+    void refusesDetachedJobWhileSavingBackup(JenkinsRule jenkins) throws Exception {
+        var job = new FailingProject(jenkins.jenkins, "job");
+        jenkins.jenkins.add(job, "job");
+        job.save();
+        var extension = ExtensionList.lookupSingleton(JobMetadataExtension.class);
+        var before = extension.getJobMetadata("job");
+        var preview = extension.updateJobMetadata("job", before.revision(), "Friendly", null, true, null);
+        job.beforeRootDirAccess = () -> assertDoesNotThrow(() -> jenkins.jenkins.remove(job));
+
+        assertThatThrownBy(() -> extension.updateJobMetadata(
+                        "job", before.revision(), "Friendly", null, false, preview.confirmationToken()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("refusing to write");
+        job.getConfigFile().unmarshal(job);
+        assertThat(job.getDisplayNameOrNull()).isNull();
+        assertThat(jenkins.jenkins.getItem("job")).isNull();
+    }
+
+    @Test
+    void restoresOriginalMetadataAfterSetterFailures(JenkinsRule jenkins) throws Exception {
+        var job = new FailingProject(jenkins.jenkins, "job");
+        jenkins.jenkins.add(job, "job");
+        job.setDescription("original");
+        var extension = ExtensionList.lookupSingleton(JobMetadataExtension.class);
+        var before = extension.getJobMetadata("job");
+        var preview = extension.updateJobMetadata("job", before.revision(), "Friendly", "updated", true, null);
+
+        job.failNextDisplayName = true;
+        assertThatThrownBy(() -> extension.updateJobMetadata(
+                        "job", before.revision(), "Friendly", "updated", false, preview.confirmationToken()))
+                .isInstanceOf(java.io.IOException.class)
+                .hasCauseInstanceOf(IllegalStateException.class);
+        job.getConfigFile().unmarshal(job);
+        assertThat(extension.getJobMetadata("job")).isEqualTo(before);
+
+        job.failNextDescription = true;
+        assertThatThrownBy(() -> extension.updateJobMetadata(
+                        "job", before.revision(), "Friendly", "updated", false, preview.confirmationToken()))
+                .isInstanceOf(java.io.IOException.class)
+                .hasCauseInstanceOf(java.io.IOException.class);
+        job.getConfigFile().unmarshal(job);
+        assertThat(extension.getJobMetadata("job")).isEqualTo(before);
+        assertThat(extension.getJobMetadataChanges("job")).hasSize(2);
+    }
+
+    @Test
+    void reportsDriftAfterSuccessfulSaveWithoutOverwritingExternalEdit(JenkinsRule jenkins) throws Exception {
+        var job = new FailingProject(jenkins.jenkins, "job");
+        jenkins.jenkins.add(job, "job");
+        job.save();
+        var extension = ExtensionList.lookupSingleton(JobMetadataExtension.class);
+        var before = extension.getJobMetadata("job");
+        var preview = extension.updateJobMetadata("job", before.revision(), "Friendly", null, true, null);
+        job.afterSuccessfulSave = () -> assertDoesNotThrow(() -> job.setDisplayNameOrNull("external edit"));
+
+        assertThatThrownBy(() -> extension.updateJobMetadata(
+                        "job", before.revision(), "Friendly", null, false, preview.confirmationToken()))
+                .isInstanceOf(java.io.IOException.class)
+                .hasMessageContaining("Metadata changed during the write");
+        job.getConfigFile().unmarshal(job);
+        assertThat(job.getDisplayNameOrNull()).isEqualTo("external edit");
+        assertThat(extension.getJobMetadataChanges("job")).hasSize(1);
+    }
+
+    @Test
+    void refusesRestorationWhenFailedWriteDetachesJob(JenkinsRule jenkins) throws Exception {
+        var job = new FailingProject(jenkins.jenkins, "job");
+        jenkins.jenkins.add(job, "job");
+        job.save();
+        var extension = ExtensionList.lookupSingleton(JobMetadataExtension.class);
+        var before = extension.getJobMetadata("job");
+        var preview = extension.updateJobMetadata("job", before.revision(), "Friendly", null, true, null);
+        job.afterSuccessfulSave = () -> {
+            assertDoesNotThrow(() -> jenkins.jenkins.remove(job));
+            throw new IllegalStateException("simulated detached save failure");
+        };
+
+        assertThatThrownBy(() -> extension.updateJobMetadata(
+                        "job", before.revision(), "Friendly", null, false, preview.confirmationToken()))
+                .isInstanceOf(java.io.IOException.class)
+                .cause()
+                .satisfies(failure -> assertThat(failure.getSuppressed())
+                        .singleElement()
+                        .satisfies(suppressed ->
+                                assertThat(suppressed).hasMessageContaining("refusing automatic restoration")));
+        job.getConfigFile().unmarshal(job);
+        assertThat(job.getDisplayNameOrNull()).isEqualTo("Friendly");
+        assertThat(jenkins.jenkins.getItem("job")).isNull();
     }
 
     @Test
