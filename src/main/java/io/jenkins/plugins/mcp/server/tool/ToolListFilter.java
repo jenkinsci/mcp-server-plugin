@@ -62,7 +62,7 @@ public final class ToolListFilter {
             @Nullable Authentication auth,
             Map<String, List<Permission>> toolPermissions) {
         List<McpSchema.Tool> visible = result.tools().stream()
-                .filter(tool -> isVisible(tool.name(), auth, toolPermissions))
+                .filter(tool -> ToolPermissions.isVisible(tool.name(), auth, toolPermissions))
                 .toList();
         return visible.size() == result.tools().size()
                 ? result
@@ -87,7 +87,7 @@ public final class ToolListFilter {
             }
             ArrayNode kept = mapper.createArrayNode();
             for (JsonNode tool : tools) {
-                if (isVisible(tool.path("name").asString(), auth, toolPermissions)) {
+                if (ToolPermissions.isVisible(tool.path("name").asString(), auth, toolPermissions)) {
                     kept.add(tool);
                 }
             }
@@ -99,10 +99,5 @@ public final class ToolListFilter {
         } catch (RuntimeException e) {
             return dataJson;
         }
-    }
-
-    private static boolean isVisible(
-            String toolName, @Nullable Authentication auth, Map<String, List<Permission>> toolPermissions) {
-        return ToolPermissions.isAllowed(auth, toolPermissions.getOrDefault(toolName, List.of()));
     }
 }

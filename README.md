@@ -16,7 +16,15 @@ The MCP (Model Context Protocol) Server Plugin for Jenkins implements the server
 
 ## MCP SDK Version
 
-This MCP Server is based on the MCP Java SDK version 0.17.2, which implements the MCP specification version 2025-06-18.
+This MCP Server is built on the MCP Java SDK 2.2.1. Each endpoint speaks these MCP versions:
+
+| Endpoint | MCP versions |
+|----------|--------------|
+| `/mcp-server/mcp` (Streamable HTTP) | 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 |
+| `/mcp-server/stateless` | 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 |
+| `/mcp-server/sse` (deprecated by the spec) | 2024-11-05 |
+
+Old and new clients share the same URL. A 2026-07-28 client sends its version in the `MCP-Protocol-Version` header on every request, and that is how the plugin tells them apart. Older clients start with `initialize` as before. Turning off `/mcp` or `/stateless` with the properties below turns off every version on that URL, 2026-07-28 included.
 
 ## Getting Started
 
