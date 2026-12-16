@@ -548,6 +548,8 @@ To add new MCP tools or functionalities:
 2. Use `@Tool` to expose methods as MCP tools.
 3. Use `@ToolParam` to define and describe tool parameters.
 
+If you return handlers from `getSyncTools()`, `getSyncPrompts()` or `getSyncResources()`, their `McpSyncServerExchange` is null on `/mcp-server/stateless` and for 2026-07-28 clients on `/mcp-server/mcp`. Those requests have no session, so check for null before you use it.
+
 Example:
 
 ```java

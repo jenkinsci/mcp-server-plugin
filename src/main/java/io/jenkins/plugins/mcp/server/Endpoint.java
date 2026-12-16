@@ -52,6 +52,7 @@ import io.modelcontextprotocol.server.McpTransportContextExtractor;
 import io.modelcontextprotocol.server.transport.HttpServletSseServerTransportProvider;
 import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransport;
 import io.modelcontextprotocol.server.transport.HttpServletStreamableServerTransportProvider;
+import io.modelcontextprotocol.server.transport.ServerHttpHeaderValidator;
 import io.modelcontextprotocol.spec.HttpHeaders;
 import io.modelcontextprotocol.spec.McpSchema;
 import io.modelcontextprotocol.spec.ProtocolVersions;
@@ -713,6 +714,8 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .jsonMapper(mapper)
                 .endpoint(endpoint)
                 .contextExtractor(createExtractor())
+                // handleMessage already checks the Origin. The SDK default allows no origin at all.
+                .httpHeaderValidator(ServerHttpHeaderValidator.NOOP)
                 .keepAliveInterval(keepAliveInterval > 0 ? Duration.ofSeconds(keepAliveInterval) : null)
                 .build();
     }
@@ -922,15 +925,19 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
     // one endpoint; switch to the SDK's routing then.
     /**
      * A 2026-07-28 client sends every request as a POST with an MCP-Protocol-Version header. Older
-     * clients either leave the header out (initialize) or send a legacy version. Any other version
-     * goes to the modern transport, which answers with the versions we support.
+     * clients either leave the header out (initialize), send it empty, or send a legacy version. Any
+     * other version goes to the modern transport, which only knows 2026-07-28 and says so.
      */
     static boolean isModernRequest(HttpServletRequest request) {
         if (!request.getMethod().equalsIgnoreCase("POST")) {
             return false;
         }
         String version = request.getHeader(HttpHeaders.PROTOCOL_VERSION);
-        return version != null && !LEGACY_PROTOCOL_VERSIONS.contains(version);
+        if (version == null || version.isBlank()) {
+            return false;
+        }
+        // A proxy may join a repeated header into "a, b". The first value is what the client sent.
+        return !LEGACY_PROTOCOL_VERSIONS.contains(version.split(",", 2)[0].trim());
     }
 
     private static boolean isSseMessageRequest(String requestedResource) {

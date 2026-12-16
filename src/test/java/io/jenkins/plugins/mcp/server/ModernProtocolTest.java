@@ -39,6 +39,7 @@ import io.modelcontextprotocol.modern.client.McpSyncClient;
 import io.modelcontextprotocol.modern.client.transport.HttpClientMcpTransport;
 import io.modelcontextprotocol.modern.client.transport.McpHttpRequestCustomizer;
 import io.modelcontextprotocol.server.McpServerFeatures;
+import io.modelcontextprotocol.spec.McpError;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -144,6 +145,24 @@ class ModernProtocolTest {
     }
 
     @Test
+    void blankOrJoinedVersionHeadersStayOnTheOlderPath(JenkinsRule jenkins) throws Exception {
+        secure(jenkins);
+        String initialize =
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\","
+                        + "\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}";
+        for (URI endpoint : endpoints(jenkins)) {
+            for (String header : List.of("", "2025-06-18, 2025-06-18")) {
+                HttpResponse<String> response =
+                        send(request(endpoint, USER, initialize).header(McpHttp.Headers.MCP_PROTOCOL_VERSION, header));
+                assertThat(response.statusCode())
+                        .as(endpoint + " with '" + header + "'")
+                        .isEqualTo(200);
+                assertThat(response.body()).contains("\"protocolVersion\":\"2025-06-18\"");
+            }
+        }
+    }
+
+    @Test
     void modernClientCanGetPromptsAndReadResources(JenkinsRule jenkins) throws Exception {
         secure(jenkins);
         for (URI endpoint : endpoints(jenkins)) {
@@ -199,15 +218,107 @@ class ModernProtocolTest {
         }
     }
 
+    @Test
+    void modernClientWithAValidOriginIsAccepted(JenkinsRule jenkins) throws Exception {
+        secure(jenkins);
+        var url = jenkins.getURL();
+        String origin = url.getProtocol() + "://" + url.getAuthority();
+        boolean previous = Endpoint.REQUIRE_ORIGIN_HEADER;
+        Endpoint.REQUIRE_ORIGIN_HEADER = true;
+        try {
+            for (URI endpoint : endpoints(jenkins)) {
+                assertThat(toolNames(client(endpoint, USER, origin)))
+                        .as(endpoint.toString())
+                        .contains("whoAmI");
+            }
+        } finally {
+            Endpoint.REQUIRE_ORIGIN_HEADER = previous;
+        }
+    }
+
+    @Test
+    void templatedResourcesErrorsAndBrokenSpecsBehaveLikeOnOlderClients(JenkinsRule jenkins) throws Exception {
+        secure(jenkins);
+        for (URI endpoint : endpoints(jenkins)) {
+            McpSyncClient client = client(endpoint, USER);
+
+            var resource = client.resource("test://job/foo").read();
+            assertThat(resource.contents())
+                    .as(endpoint.toString())
+                    .extracting(c -> ((io.modelcontextprotocol.modern.McpSchema.TextResourceContents) c).text())
+                    .containsExactly("job test://job/foo");
+
+            assertThatThrownBy(() -> client.prompt("fail").get())
+                    .as(endpoint.toString())
+                    .hasMessageContaining("Unknown branch");
+
+            // The resource that can't be converted is hidden, and everything else still works.
+            assertThat(client.resources().list().resources())
+                    .extracting(io.modelcontextprotocol.modern.McpSchema.Resource::uri)
+                    .contains("test://job/{name}")
+                    .doesNotContain("test://broken");
+            assertThat(toolNames(client)).contains("whoAmI");
+        }
+    }
+
+    @TestExtension("templatedResourcesErrorsAndBrokenSpecsBehaveLikeOnOlderClients")
+    public static class TemplatedFailingAndBroken implements McpServerExtension {
+        @Override
+        public List<McpServerFeatures.SyncPromptSpecification> getSyncPrompts() {
+            return List.of(new McpServerFeatures.SyncPromptSpecification(
+                    new McpSchema.Prompt("fail", "Always fails", List.of()), (exchange, request) -> {
+                        throw McpError.builder(McpSchema.ErrorCodes.INVALID_PARAMS)
+                                .message("Unknown branch")
+                                .build();
+                    }));
+        }
+
+        @Override
+        public List<McpServerFeatures.SyncResourceSpecification> getSyncResources() {
+            return List.of(
+                    new McpServerFeatures.SyncResourceSpecification(
+                            McpSchema.Resource.builder()
+                                    .uri("test://job/{name}")
+                                    .name("job")
+                                    .mimeType("text/plain")
+                                    .build(),
+                            (exchange, request) ->
+                                    new McpSchema.ReadResourceResult(List.of(new McpSchema.TextResourceContents(
+                                            request.uri(), "text/plain", "job " + request.uri())))),
+                    new McpServerFeatures.SyncResourceSpecification(
+                            McpSchema.Resource.builder()
+                                    .uri("test://broken")
+                                    .name("broken")
+                                    .meta(Map.of("boom", new Unserializable()))
+                                    .build(),
+                            (exchange, request) -> new McpSchema.ReadResourceResult(List.of())));
+        }
+    }
+
+    /** Jackson can't serialize this: its only getter throws. */
+    public static class Unserializable {
+        public String getValue() {
+            throw new IllegalStateException("boom");
+        }
+    }
+
     private static List<URI> endpoints(JenkinsRule jenkins) throws Exception {
         URI root = jenkins.getURL().toURI();
         return List.of(root.resolve(Endpoint.MCP_SERVER_STREAMABLE), root.resolve(Endpoint.MCP_SERVER_STATELESS));
     }
 
     private static McpSyncClient client(URI endpoint, String user) {
+        return client(endpoint, user, null);
+    }
+
+    private static McpSyncClient client(URI endpoint, String user, String origin) {
         var transport = HttpClientMcpTransport.builder(endpoint)
-                .requestCustomizer(McpHttpRequestCustomizer.fromSync(
-                        (request, headers, context) -> headers.set("Authorization", basicAuth(user))))
+                .requestCustomizer(McpHttpRequestCustomizer.fromSync((request, headers, context) -> {
+                    headers.set("Authorization", basicAuth(user));
+                    if (origin != null) {
+                        headers.set("Origin", origin);
+                    }
+                }))
                 .build();
         return McpClient.sync(transport).build();
     }
