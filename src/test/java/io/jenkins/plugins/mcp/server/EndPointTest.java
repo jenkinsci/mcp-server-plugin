@@ -77,7 +77,9 @@ public class EndPointTest {
                             "getSystemLog",
                             "getLogRecorders",
                             "cancelBuild",
-                            "scanMultibranchPipeline");
+                            "scanMultibranchPipeline",
+                            "getPipelineStages",
+                            "getStageLog");
         }
     }
 
@@ -117,7 +119,9 @@ public class EndPointTest {
                 "getJobScm",
                 "getBuildScm",
                 "getBuildChangeSets",
-                "findJobsWithScmUrl"
+                "findJobsWithScmUrl",
+                "getPipelineStages",
+                "getStageLog"
             }) {
                 assertReadOnly.accept(name);
             }
