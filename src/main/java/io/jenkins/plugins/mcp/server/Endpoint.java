@@ -44,6 +44,7 @@ import io.jenkins.plugins.mcp.server.tool.ToolPermissions;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper;
 import io.modelcontextprotocol.json.schema.jackson3.DefaultJsonSchemaValidator;
+import io.modelcontextprotocol.modern.server.transport.HttpServletMcpTransport;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpServerFeatures;
 import io.modelcontextprotocol.server.McpStatelessServerFeatures;
@@ -51,7 +52,10 @@ import io.modelcontextprotocol.server.McpTransportContextExtractor;
 import io.modelcontextprotocol.server.transport.HttpServletSseServerTransportProvider;
 import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransport;
 import io.modelcontextprotocol.server.transport.HttpServletStreamableServerTransportProvider;
+import io.modelcontextprotocol.server.transport.ServerHttpHeaderValidator;
+import io.modelcontextprotocol.spec.HttpHeaders;
 import io.modelcontextprotocol.spec.McpSchema;
+import io.modelcontextprotocol.spec.ProtocolVersions;
 import jakarta.servlet.AsyncEvent;
 import jakarta.servlet.AsyncListener;
 import jakarta.servlet.FilterChain;
@@ -68,6 +72,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -209,6 +214,13 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
     public static boolean DISABLE_MCP_STREAMABLE =
             SystemProperties.getBoolean(Endpoint.class.getName() + ".disableMcpStreamable", false);
 
+    // Versions that start with initialize
+    private static final Set<String> LEGACY_PROTOCOL_VERSIONS = Set.of(
+            ProtocolVersions.MCP_2024_11_05,
+            ProtocolVersions.MCP_2025_03_26,
+            ProtocolVersions.MCP_2025_06_18,
+            ProtocolVersions.MCP_2025_11_25);
+
     /**
      * Maximum time in seconds to wait for an SSE message to be processed before
      * releasing the Jetty handler thread. The MCP Java SDK's
@@ -290,6 +302,9 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
     HttpServletSseServerTransportProvider httpServletSseServerTransportProvider;
     HttpServletStreamableServerTransportProvider httpServletStreamableServerTransportProvider;
     HttpServletStatelessServerTransport httpServletStatelessServerTransport;
+    // 2026-07-28 transports, one per endpoint that serves both eras
+    HttpServletMcpTransport modernStreamableTransport;
+    HttpServletMcpTransport modernStatelessTransport;
 
     /**
      * Set once {@link #init()} has finished publishing the transports. Volatile so later requests can
@@ -413,11 +428,42 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                         instructions);
             }
 
+            // The stateless endpoint and the 2026-07-28 server share these specs.
+            var statelessTools = convertToStatelessTools(resolvedTools);
+            var statelessValidator = new LenientJsonSchemaValidator(
+                    new DefaultJsonSchemaValidator(objectMapper),
+                    statelessTools.stream()
+                            .map(McpStatelessServerFeatures.SyncToolSpecification::tool)
+                            .toList());
+            var statelessPrompts = convertToStatelessPrompts(prompts);
+            var statelessResources = convertToStatelessResources(resources);
+
             // Initialize stateless transport if enabled
             if (!DISABLE_MCP_STATELESS) {
                 initStateless(
-                        serverCapabilities, resolvedTools, prompts, resources, serverName, pluginVersion, instructions);
+                        serverCapabilities,
+                        statelessTools,
+                        statelessValidator,
+                        statelessPrompts,
+                        statelessResources,
+                        serverName,
+                        pluginVersion,
+                        instructions);
             }
+
+            var mapper = new JacksonMcpJsonMapper(objectMapper);
+            var modernServer = ModernMcpServer.create(
+                    mapper,
+                    statelessValidator,
+                    statelessTools,
+                    statelessPrompts,
+                    statelessResources,
+                    toolPermissions,
+                    serverName,
+                    pluginVersion,
+                    instructions);
+            modernStreamableTransport = modernTransport(modernServer, mapper, STREAMABLE_ENDPOINT);
+            modernStatelessTransport = modernTransport(modernServer, mapper, STATELESS_ENDPOINT);
 
             // Publish only after every transport exists. An earlier write would let a concurrent
             // request observe initialized == true and call a transport that is still null.
@@ -662,24 +708,27 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 SESSION_SWEEP_INTERVAL);
     }
 
+    private HttpServletMcpTransport modernTransport(
+            io.modelcontextprotocol.modern.server.McpServer server, JacksonMcpJsonMapper mapper, String endpoint) {
+        return HttpServletMcpTransport.builder(server)
+                .jsonMapper(mapper)
+                .endpoint(endpoint)
+                .contextExtractor(createExtractor())
+                // handleMessage already checks the Origin. The SDK default allows no origin at all.
+                .httpHeaderValidator(ServerHttpHeaderValidator.NOOP)
+                .keepAliveInterval(keepAliveInterval > 0 ? Duration.ofSeconds(keepAliveInterval) : null)
+                .build();
+    }
+
     private void initStateless(
             McpSchema.ServerCapabilities serverCapabilities,
-            List<ToolCandidate> resolvedTools,
-            List<McpServerFeatures.SyncPromptSpecification> prompts,
-            List<McpServerFeatures.SyncResourceSpecification> resources,
+            List<McpStatelessServerFeatures.SyncToolSpecification> statelessTools,
+            LenientJsonSchemaValidator statelessValidator,
+            Map<String, McpStatelessServerFeatures.SyncPromptSpecification> statelessPrompts,
+            Map<String, McpStatelessServerFeatures.SyncResourceSpecification> statelessResources,
             String pluginName,
             String pluginVersion,
             String instructions) {
-
-        // Convert resolved tool specs to stateless tool specs
-        var statelessTools = convertToStatelessTools(resolvedTools);
-        var statelessValidator = new LenientJsonSchemaValidator(
-                new DefaultJsonSchemaValidator(objectMapper),
-                statelessTools.stream()
-                        .map(McpStatelessServerFeatures.SyncToolSpecification::tool)
-                        .toList());
-        var statelessPrompts = convertToStatelessPrompts(prompts);
-        var statelessResources = convertToStatelessResources(resources);
 
         httpServletStatelessServerTransport = HttpServletStatelessServerTransport.builder()
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
@@ -812,6 +861,8 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             }
             if (isBrowserRequest(req)) {
                 serveBrowserPage(resp);
+            } else if (isModernRequest(req)) {
+                handleMessage(req, resp, modernStatelessTransport);
             } else {
                 handleStatelessMessage(req, resp);
             }
@@ -848,23 +899,45 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             }
             if (isBrowserRequest(req)) {
                 serveBrowserPage(resp);
+                return true;
+            }
+            McpConnectionMetrics.recordStreamableRequest();
+            if (isModernRequest(req)) {
+                handleMessage(req, resp, modernStreamableTransport);
             } else if (req.getMethod().equalsIgnoreCase("POST")) {
                 // POST responses carry tools/list as SSE frames. Filter them with the user established
                 // by the filters that ran before Stapler.
-                McpConnectionMetrics.recordStreamableRequest();
                 handleMessage(
                         req,
                         new ToolListFilteringHttpServletResponse(
                                 resp, Jenkins.getAuthentication2(), toolPermissions, objectMapper),
                         httpServletStreamableServerTransportProvider);
             } else {
-                McpConnectionMetrics.recordStreamableRequest();
                 handleMessage(req, resp, httpServletStreamableServerTransportProvider);
             }
             return true;
         }
 
         return false;
+    }
+
+    // shortcut: we pick the era here until java-sdk #1203 (planned for 2.3.0) can serve both eras on
+    // one endpoint; switch to the SDK's routing then.
+    /**
+     * A 2026-07-28 client sends every request as a POST with an MCP-Protocol-Version header. Older
+     * clients either leave the header out (initialize), send it empty, or send a legacy version. Any
+     * other version goes to the modern transport, which only knows 2026-07-28 and says so.
+     */
+    static boolean isModernRequest(HttpServletRequest request) {
+        if (!request.getMethod().equalsIgnoreCase("POST")) {
+            return false;
+        }
+        String version = request.getHeader(HttpHeaders.PROTOCOL_VERSION);
+        if (version == null || version.isBlank()) {
+            return false;
+        }
+        // A proxy may join a repeated header into "a, b". The first value is what the client sent.
+        return !LEGACY_PROTOCOL_VERSIONS.contains(version.split(",", 2)[0].trim());
     }
 
     private static boolean isSseMessageRequest(String requestedResource) {

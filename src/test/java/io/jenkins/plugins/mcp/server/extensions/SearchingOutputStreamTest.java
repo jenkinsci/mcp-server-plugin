@@ -3,13 +3,47 @@ package io.jenkins.plugins.mcp.server.extensions;
 import static io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.SearchingOutputStream;
 import static org.assertj.core.api.Assertions.*;
 
+import hudson.console.PlainTextConsoleOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class SearchingOutputStreamTest {
+
+    @Test
+    void stopsWhenOutOfTimeAndKeepsTheMatchesSoFar() throws Exception {
+        SearchingOutputStream sos = new SearchingOutputStream("test", false, false, 10, 0);
+        sos.stopAfter(Duration.ofSeconds(1));
+        sos.write("test 1\n".getBytes(StandardCharsets.UTF_8));
+        assertThat(sos.timedOut).isFalse();
+
+        Thread.sleep(1100);
+        assertThatThrownBy(() -> sos.write("test 2\n".getBytes(StandardCharsets.UTF_8)))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(sos.timedOut).isTrue();
+        assertThat(sos.getMatches())
+                .extracting(BuildLogsExtension.SearchMatch::getMatchedLine)
+                .containsExactly("test 1");
+        // Closing after a timeout must not scan or throw again.
+        sos.close();
+    }
+
+    @Test
+    void stopsWhenOutOfTimeEvenWithoutANewline() throws Exception {
+        SearchingOutputStream sos = new SearchingOutputStream("test", false, false, 10, 0);
+        sos.stopAfter(Duration.ofSeconds(1));
+        OutputStream raw = sos.checkingTime(new PlainTextConsoleOutputStream(sos));
+        byte[] chunk = "test, no newline ".repeat(100).getBytes(StandardCharsets.UTF_8);
+        raw.write(chunk);
+
+        Thread.sleep(1100);
+        assertThatThrownBy(() -> raw.write(chunk)).isInstanceOf(RuntimeException.class);
+        assertThat(sos.timedOut).isTrue();
+    }
 
     @Test
     void testSimpleStringMatch() throws IOException {

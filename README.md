@@ -16,7 +16,15 @@ The MCP (Model Context Protocol) Server Plugin for Jenkins implements the server
 
 ## MCP SDK Version
 
-This MCP Server is based on the MCP Java SDK version 0.17.2, which implements the MCP specification version 2025-06-18.
+This MCP Server is built on the MCP Java SDK 2.2.1. Each endpoint speaks these MCP versions:
+
+| Endpoint | MCP versions |
+|----------|--------------|
+| `/mcp-server/mcp` (Streamable HTTP) | 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 |
+| `/mcp-server/stateless` | 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 |
+| `/mcp-server/sse` (deprecated by the spec) | 2024-11-05 |
+
+Old and new clients share the same URL. A 2026-07-28 client sends its version in the `MCP-Protocol-Version` header on every request, and that is how the plugin tells them apart. Older clients start with `initialize` as before. Turning off `/mcp` or `/stateless` with the properties below turns off every version on that URL, 2026-07-28 included.
 
 ## Getting Started
 
@@ -31,6 +39,7 @@ The following system properties can be used to configure the MCP Server plugin:
 - hard limit on max number of log lines to return with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.limit.max=10000` (default 10000)
 - longest `searchBuildLog` pattern accepted with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.pattern.maxLength=1000` (default 1000 characters)
 - how many characters one `searchBuildLog` regex may read from a single log line before the search is abandoned, with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.pattern.maxReadsPerLine=10000000` (default 10,000,000)
+- how long one `searchBuildLog` call may scan before it stops and returns the matches found so far (flagged with `timedOut`), with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.search.timeoutSeconds=600` (default 600 seconds, 0 turns it off)
 - disable stateless endpoint with `io.jenkins.plugins.mcp.server.Endpoint.disableMcpStateless=true` (default false)
 - disable SSE endpoint with `io.jenkins.plugins.mcp.server.Endpoint.disableMcpSse=true` (default false)
 - disable streamable HTTP endpoint with `io.jenkins.plugins.mcp.server.Endpoint.disableMcpStreamable=true` (default false)
@@ -539,6 +548,8 @@ To add new MCP tools or functionalities:
 1. Create a class implementing `McpServerExtension`.
 2. Use `@Tool` to expose methods as MCP tools.
 3. Use `@ToolParam` to define and describe tool parameters.
+
+If you return handlers from `getSyncTools()`, `getSyncPrompts()` or `getSyncResources()`, their `McpSyncServerExchange` is null on `/mcp-server/stateless` and for 2026-07-28 clients on `/mcp-server/mcp`. Those requests have no session, so check for null before you use it.
 
 Example:
 

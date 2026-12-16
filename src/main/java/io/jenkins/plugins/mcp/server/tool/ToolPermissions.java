@@ -28,9 +28,12 @@ package io.jenkins.plugins.mcp.server.tool;
 
 import hudson.security.ACL;
 import hudson.security.Permission;
+import io.jenkins.plugins.mcp.server.Endpoint;
+import io.modelcontextprotocol.common.McpTransportContext;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import jenkins.model.Jenkins;
 import org.springframework.lang.Nullable;
 import org.springframework.security.core.Authentication;
@@ -77,5 +80,18 @@ public final class ToolPermissions {
         }
         ACL acl = jenkins.getACL();
         return required.stream().anyMatch(permission -> acl.hasPermission2(auth, permission));
+    }
+
+    /** Whether a caller may see and call a tool. A tool with no entry needs no permission. */
+    public static boolean isVisible(
+            String toolName, @Nullable Authentication auth, Map<String, List<Permission>> toolPermissions) {
+        return isAllowed(auth, toolPermissions.getOrDefault(toolName, List.of()));
+    }
+
+    /** The caller that Endpoint stored on the transport context, or null when there is none. */
+    @Nullable
+    public static Authentication authenticationOf(@Nullable McpTransportContext context) {
+        Object auth = context == null ? null : context.get(Endpoint.AUTHENTICATION);
+        return auth instanceof Authentication a ? a : null;
     }
 }

@@ -47,6 +47,7 @@ import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -78,6 +79,14 @@ public class BuildLogsExtension implements McpServerExtension {
      */
     static final long MAX_MATCH_READS_PER_LINE =
             SystemProperties.getLong(BuildLogsExtension.class.getName() + ".pattern.maxReadsPerLine", 10_000_000L);
+
+    /**
+     * How long one searchBuildLog call may scan, in seconds. After that it stops and returns what it
+     * found so far. Nothing interrupts a search when the client goes away, so this is what frees the
+     * thread on a huge log. Zero or less turns the limit off.
+     */
+    static final long SEARCH_TIMEOUT_SECONDS =
+            SystemProperties.getLong(BuildLogsExtension.class.getName() + ".search.timeoutSeconds", 600L);
 
     @Tool(
             description =
@@ -151,7 +160,9 @@ public class BuildLogsExtension implements McpServerExtension {
     @Tool(
             description =
                     "Search for log lines matching a pattern in a specific build or the last build of a Jenkins job. "
-                            + "Returns matching lines with their line numbers and context.",
+                            + "Returns matching lines with their line numbers and context. "
+                            + "If 'timedOut' is true, the search ran out of time before the end of the log, "
+                            + "so the matches are only those found up to line 'totalLines'.",
             annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false))
     public SearchLogResponse searchBuildLog(
             @ToolParam(description = "Job full name of the Jenkins job (e.g., 'folder/job-name')") String jobFullName,
@@ -240,13 +251,21 @@ public class BuildLogsExtension implements McpServerExtension {
 
         try (SearchingOutputStream sos = new SearchingOutputStream(
                 pattern, useRegex, ignoreCase, maxMatches, contextLines, true, run.getCharset())) {
+            sos.stopAfter(Duration.ofSeconds(Math.max(SEARCH_TIMEOUT_SECONDS, 0)));
             PlainTextConsoleOutputStream plain = new PlainTextConsoleOutputStream(sos);
             try {
-                drain(run.getLogText(), 0L, plain);
+                drain(run.getLogText(), 0L, sos.checkingTime(plain));
                 plain.forceEol();
                 sos.forceEol();
             } catch (StopReading ignored) {
-                // budget hit, every open match has its trailing context: nothing useful left to scan
+                // budget hit or out of time: either way we return what we have
+            }
+            if (sos.timedOut) {
+                log.info(
+                        "searchBuildLog on {} stopped after {}s at line {}",
+                        run.getFullDisplayName(),
+                        SEARCH_TIMEOUT_SECONDS,
+                        sos.lineNumber);
             }
             return new SearchLogResponse(
                     pattern,
@@ -255,7 +274,8 @@ public class BuildLogsExtension implements McpServerExtension {
                     sos.getMatches().size(),
                     sos.hasMoreMatches,
                     sos.lineNumber,
-                    sos.getMatches());
+                    sos.getMatches(),
+                    sos.timedOut);
         }
     }
 
@@ -554,6 +574,9 @@ public class BuildLogsExtension implements McpServerExtension {
         private boolean terminated = false;
         private long lineNumber = 0;
         private Pattern compiledPattern;
+        private long startNanos;
+        private long timeoutNanos;
+        boolean timedOut;
 
         public SearchingOutputStream(
                 String pattern, boolean useRegex, boolean ignoreCase, int maxMatches, int contextLines)
@@ -618,6 +641,7 @@ public class BuildLogsExtension implements McpServerExtension {
                 terminated = true;
                 throw new InterruptedIOException("Log search cancelled after " + lineNumber + " lines");
             }
+            checkTime();
             lineNumber++;
             String line = new String(b, 0, len, charset).trim();
 
@@ -695,6 +719,32 @@ public class BuildLogsExtension implements McpServerExtension {
                     iterator.remove();
                 }
             }
+        }
+
+        /** Stops the scan once it has run this long, keeping the matches found so far. Zero means no limit. */
+        void stopAfter(Duration timeout) {
+            startNanos = System.nanoTime();
+            timeoutNanos = timeout.toNanos();
+        }
+
+        /** Stops the scan when out of time. Also called per raw chunk, so a log with no newline can't run on. */
+        void checkTime() {
+            if (timeoutNanos > 0 && System.nanoTime() - startNanos >= timeoutNanos) {
+                terminated = true;
+                timedOut = true;
+                throw StopReading.INSTANCE;
+            }
+        }
+
+        /** Wraps the raw log stream so the time limit is checked before any line buffering. */
+        OutputStream checkingTime(OutputStream out) {
+            return new FilterOutputStream(out) {
+                @Override
+                public void write(byte[] b, int off, int len) throws IOException {
+                    checkTime();
+                    out.write(b, off, len);
+                }
+            };
         }
 
         public List<SearchMatch> getMatches() {
@@ -871,7 +921,8 @@ public class BuildLogsExtension implements McpServerExtension {
             int matchCount,
             boolean hasMoreMatches,
             long totalLines,
-            List<SearchMatch> matches) {}
+            List<SearchMatch> matches,
+            boolean timedOut) {}
 
     @Getter
     @RequiredArgsConstructor
