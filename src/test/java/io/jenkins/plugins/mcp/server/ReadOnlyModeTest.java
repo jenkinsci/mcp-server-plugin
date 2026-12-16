@@ -245,6 +245,26 @@ class ReadOnlyModeTest {
         assertThat(McpServerConfiguration.isReadOnlyModeEnabled()).isFalse();
     }
 
+    /** Adapted from jenkinsci/mcp-server-plugin#332. */
+    @Test
+    void isReadOnlyToolJudgesProgrammaticTools(JenkinsRule jenkins) {
+        var read =
+                programmaticTool("customRead", new McpSchema.ToolAnnotations(null, true, false, null, null, null), "");
+        var write =
+                programmaticTool("customWrite", new McpSchema.ToolAnnotations(null, false, true, null, null, null), "");
+        var unannotated = programmaticTool("customUnannotated", null, "");
+
+        assertThat(Endpoint.isReadOnlyTool(candidate("customRead", read))).isTrue();
+        assertThat(Endpoint.isReadOnlyTool(candidate("customWrite", write))).isFalse();
+        assertThat(Endpoint.isReadOnlyTool(candidate("customUnannotated", unannotated)))
+                .isFalse();
+        assertThat(Endpoint.isReadOnlyTool(candidate("noSpec", null))).isFalse();
+    }
+
+    private static Endpoint.ToolCandidate candidate(String name, McpServerFeatures.SyncToolSpecification spec) {
+        return new Endpoint.ToolCandidate(name, 0, false, false, null, null, spec, name);
+    }
+
     static Set<String> toolNames(McpSchema.ListToolsResult result) {
         Set<String> names = new HashSet<>();
         result.tools().forEach(tool -> names.add(tool.name()));

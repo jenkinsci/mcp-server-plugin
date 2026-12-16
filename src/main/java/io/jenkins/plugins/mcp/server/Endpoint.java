@@ -580,6 +580,11 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 readOnlyTools.add(candidate.name());
             }
         }
+        log.info(
+                "MCP read-only mode is {}: {} read-only tools stay available, {} other tools are hidden while it is on",
+                McpServerConfiguration.isReadOnlyModeEnabled() ? "on" : "off",
+                readOnlyTools.size(),
+                resolvedTools.size() - readOnlyTools.size());
         return new ToolAccessPolicy(permissions, readOnlyTools, McpServerConfiguration::isReadOnlyModeEnabled);
     }
 
@@ -587,12 +592,15 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
      * Whether a tool declares that it does not change Jenkins. For a {@code @Tool} method that is
      * {@code annotations = @Tool.Annotations(readOnlyHint = true)}; for a programmatic tool, a
      * {@code readOnlyHint} of {@code true} in its {@link McpSchema.ToolAnnotations}. A tool without that
-     * hint is treated as one that changes Jenkins.
+     * hint, or without a tool definition at all, is treated as one that changes Jenkins.
      */
     static boolean isReadOnlyTool(ToolCandidate candidate) {
         if (candidate.method() != null) {
             Tool tool = candidate.method().getAnnotation(Tool.class);
             return tool != null && tool.annotations().readOnlyHint();
+        }
+        if (candidate.spec() == null || candidate.spec().tool() == null) {
+            return false;
         }
         McpSchema.ToolAnnotations annotations = candidate.spec().tool().annotations();
         return annotations != null && Boolean.TRUE.equals(annotations.readOnlyHint());

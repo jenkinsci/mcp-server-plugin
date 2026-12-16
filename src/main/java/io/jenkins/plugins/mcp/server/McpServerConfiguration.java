@@ -95,6 +95,12 @@ public class McpServerConfiguration extends GlobalConfiguration {
      */
     @DataBoundSetter
     public void setReadOnly(boolean readOnly) {
+        if (this.readOnly != readOnly) {
+            log.info(
+                    "MCP read-only mode setting switched {}{}",
+                    readOnly ? "on" : "off",
+                    Endpoint.READ_ONLY ? " (no effect: forced on by the system property)" : "");
+        }
         this.readOnly = readOnly;
         save();
     }
