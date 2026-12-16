@@ -47,6 +47,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import jenkins.model.Jenkins;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -146,6 +149,36 @@ class ReadOnlyModeTest {
 
             McpServerConfiguration.get().setReadOnly(false);
             assertThat(toolNames(client.listTools())).contains("triggerBuild");
+        }
+    }
+
+    @McpClientTest
+    void switchingNotifiesConnectedClients(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
+            throws Exception {
+        var changes = new LinkedBlockingQueue<Set<String>>();
+        try (var client = jenkinsMcpClientBuilder
+                .jenkins(jenkins)
+                .toolsChangeConsumer(tools ->
+                        changes.add(tools.stream().map(McpSchema.Tool::name).collect(Collectors.toSet())))
+                .build()) {
+            assertThat(toolNames(client.listTools())).contains("triggerBuild");
+
+            McpServerConfiguration.get().setReadOnly(true);
+            assertThat(changes.poll(30, TimeUnit.SECONDS))
+                    .as("tool list after switching read-only mode on")
+                    .isNotNull()
+                    .doesNotContain("triggerBuild")
+                    .contains("getJob");
+
+            McpServerConfiguration.get().setReadOnly(false);
+            assertThat(changes.poll(30, TimeUnit.SECONDS))
+                    .as("tool list after switching read-only mode off")
+                    .isNotNull()
+                    .contains("triggerBuild");
+
+            // Saving without a change sends nothing.
+            McpServerConfiguration.get().setReadOnly(false);
+            assertThat(changes.poll(2, TimeUnit.SECONDS)).isNull();
         }
     }
 

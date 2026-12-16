@@ -95,7 +95,8 @@ public class McpServerConfiguration extends GlobalConfiguration {
      */
     @DataBoundSetter
     public void setReadOnly(boolean readOnly) {
-        if (this.readOnly != readOnly) {
+        boolean changed = this.readOnly != readOnly;
+        if (changed) {
             log.info(
                     "MCP read-only mode setting switched {}{}",
                     readOnly ? "on" : "off",
@@ -103,6 +104,10 @@ public class McpServerConfiguration extends GlobalConfiguration {
         }
         this.readOnly = readOnly;
         save();
+        // The server advertises tools.listChanged, so clients only list the tools again when told to.
+        if (changed && !Endpoint.READ_ONLY) {
+            Endpoint.notifyToolsListChanged();
+        }
     }
 
     /** Whether the system property {@code io.jenkins.plugins.mcp.server.Endpoint.readOnly} forces read-only mode. */

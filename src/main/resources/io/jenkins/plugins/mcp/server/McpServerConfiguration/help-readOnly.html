@@ -11,8 +11,9 @@
     Clients on the 2026-07-28 protocol see a refused tool as unknown.
   </p>
   <p>
-    The change takes effect on the next MCP request, without a restart. A client that listed the tools
-    before may keep showing them until it lists them again, but its calls are refused.
+    The change takes effect on the next MCP request, without a restart. Connected clients are told that
+    the tool list changed. A client that ignores that notice keeps showing its old list until it lists
+    the tools again, but calls to hidden tools are refused.
   </p>
   <p>
     The system property <code>io.jenkins.plugins.mcp.server.Endpoint.readOnly=true</code> forces read-only

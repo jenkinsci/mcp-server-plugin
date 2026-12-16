@@ -106,8 +106,10 @@ How it works:
 - Permissions still apply on top: read-only mode only hides tools, it never makes extra tools available.
 - It covers tools only. Prompts and resources that other plugins contribute are not filtered, since MCP
   treats reading them as free of side effects.
-- Switching it takes effect on the next request, without a restart. A client that listed the tools
-  before the switch may keep showing them until it lists them again, but its calls are refused.
+- Switching it takes effect on the next request, without a restart. Connected SSE and Streamable HTTP
+  sessions get a `notifications/tools/list_changed`, so clients that honor it list the tools again. A
+  client that ignores it keeps showing its old list until it lists the tools again; calls to hidden
+  tools are refused meanwhile. Changing the system property at runtime sends no notification.
 
 #### Search pattern cost
 

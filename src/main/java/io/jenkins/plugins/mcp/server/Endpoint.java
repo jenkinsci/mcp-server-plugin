@@ -31,6 +31,7 @@ import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import hudson.Extension;
 import hudson.ExtensionComponent;
+import hudson.ExtensionList;
 import hudson.PluginWrapper;
 import hudson.init.Terminator;
 import hudson.model.UnprotectedRootAction;
@@ -51,6 +52,7 @@ import io.modelcontextprotocol.modern.server.transport.HttpServletMcpTransport;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpServerFeatures;
 import io.modelcontextprotocol.server.McpStatelessServerFeatures;
+import io.modelcontextprotocol.server.McpSyncServer;
 import io.modelcontextprotocol.server.McpTransportContextExtractor;
 import io.modelcontextprotocol.server.transport.HttpServletSseServerTransportProvider;
 import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransport;
@@ -317,6 +319,9 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
     SseSessions sseSessions;
     HttpServletStreamableServerTransportProvider httpServletStreamableServerTransportProvider;
     HttpServletStatelessServerTransport httpServletStatelessServerTransport;
+    // Kept so a read-only mode switch can send notifications/tools/list_changed to their sessions.
+    private volatile McpSyncServer sseServer;
+    private volatile McpSyncServer streamableServer;
     // 2026-07-28 transports, one per endpoint that serves both eras
     HttpServletMcpTransport modernStreamableTransport;
     HttpServletMcpTransport modernStatelessTransport;
@@ -658,6 +663,38 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .build();
     }
 
+    /**
+     * Tells the connected SSE and Streamable HTTP sessions that the tool list changed, so clients that
+     * honor {@code listChanged} list the tools again. Called when read-only mode is switched; 2026-07-28
+     * clients need no notice, since their tool list is never cached. Does nothing before the first MCP
+     * request has built the servers. Sends asynchronously, so saving the configuration never waits on a
+     * slow or gone client.
+     */
+    static void notifyToolsListChanged() {
+        ExtensionList<Endpoint> endpoints;
+        try {
+            endpoints = ExtensionList.lookup(Endpoint.class);
+        } catch (RuntimeException e) {
+            log.debug("Cannot look up the MCP endpoint to send notifications/tools/list_changed", e);
+            return;
+        }
+        for (Endpoint endpoint : endpoints) {
+            endpoint.notifySessionsToolsListChanged();
+        }
+    }
+
+    private void notifySessionsToolsListChanged() {
+        for (McpSyncServer server : new McpSyncServer[] {sseServer, streamableServer}) {
+            if (server != null) {
+                server.getAsyncServer()
+                        .notifyToolsListChanged()
+                        .subscribe(
+                                null,
+                                e -> log.debug("Failed to send notifications/tools/list_changed to MCP clients", e));
+            }
+        }
+    }
+
     private ToolCandidate selectToolWinner(String name, List<ToolCandidate> candidates) {
         if (candidates.size() == 1) {
             return candidates.get(0);
@@ -786,7 +823,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             sseSessions.startKeepAlive(interval, interval);
         }
 
-        io.modelcontextprotocol.server.McpServer.sync(
+        sseServer = io.modelcontextprotocol.server.McpServer.sync(
                         new PermissionFilteringServerTransportProvider(sseSessions, toolAccessPolicy))
                 .serverInfo(pluginName, pluginVersion)
                 .instructions(instructions)
@@ -806,7 +843,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .sessionSweepInterval(SESSION_SWEEP_INTERVAL > 0 ? Duration.ofSeconds(SESSION_SWEEP_INTERVAL) : null)
                 .build();
 
-        io.modelcontextprotocol.server.McpServer.sync(httpServletStreamableServerTransportProvider)
+        streamableServer = io.modelcontextprotocol.server.McpServer.sync(httpServletStreamableServerTransportProvider)
                 .serverInfo(pluginName, pluginVersion)
                 .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))

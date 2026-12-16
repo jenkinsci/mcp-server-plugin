@@ -28,6 +28,9 @@ package io.jenkins.plugins.mcp.server.junit;
 
 import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.client.transport.customizer.McpSyncHttpClientRequestCustomizer;
+import io.modelcontextprotocol.spec.McpSchema;
+import java.util.List;
+import java.util.function.Consumer;
 import org.jvnet.hudson.test.JenkinsRule;
 
 public interface JenkinsMcpClientBuilder {
@@ -38,6 +41,9 @@ public interface JenkinsMcpClientBuilder {
 
     JenkinsMcpClientBuilder requestTimeoutSeconds(int seconds);
 
+    /** Called with the new tool list each time the server sends notifications/tools/list_changed. */
+    JenkinsMcpClientBuilder toolsChangeConsumer(Consumer<List<McpSchema.Tool>> consumer);
+
     McpSyncClient build();
 
     abstract class AbstractJenkinsMcpClientBuilder implements JenkinsMcpClientBuilder {
@@ -45,6 +51,7 @@ public interface JenkinsMcpClientBuilder {
         protected McpSyncHttpClientRequestCustomizer requestCustomizer;
         protected int requestTimeoutSeconds = 300;
         protected int initializationTimeoutSeconds = 300;
+        protected Consumer<List<McpSchema.Tool>> toolsChangeConsumer;
 
         @Override
         public JenkinsMcpClientBuilder jenkins(JenkinsRule jenkinsRule) {
@@ -61,6 +68,12 @@ public interface JenkinsMcpClientBuilder {
         @Override
         public JenkinsMcpClientBuilder requestTimeoutSeconds(int seconds) {
             this.requestTimeoutSeconds = seconds;
+            return this;
+        }
+
+        @Override
+        public JenkinsMcpClientBuilder toolsChangeConsumer(Consumer<List<McpSchema.Tool>> consumer) {
+            this.toolsChangeConsumer = consumer;
             return this;
         }
     }
