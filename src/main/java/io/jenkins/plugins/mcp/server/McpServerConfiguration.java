@@ -55,6 +55,9 @@ public class McpServerConfiguration extends GlobalConfiguration {
 
     private String instructions;
 
+    // Written on save, read by every MCP request thread.
+    private volatile boolean readOnly;
+
     public McpServerConfiguration() {
         load();
     }
@@ -76,6 +79,43 @@ public class McpServerConfiguration extends GlobalConfiguration {
     public void setInstructions(@CheckForNull String instructions) {
         this.instructions = Util.fixEmptyAndTrim(instructions);
         save();
+    }
+
+    /**
+     * Whether read-only mode is switched on here. See {@link #isReadOnlyModeEnabled()} for the value
+     * the server actually uses.
+     */
+    public boolean isReadOnly() {
+        return readOnly;
+    }
+
+    /**
+     * Switches read-only mode on or off. While it is on, MCP clients only see and can only call tools
+     * whose {@code readOnlyHint} is {@code true}. Takes effect on the next request, without a restart.
+     */
+    @DataBoundSetter
+    public void setReadOnly(boolean readOnly) {
+        this.readOnly = readOnly;
+        save();
+    }
+
+    /** Whether the system property {@code io.jenkins.plugins.mcp.server.Endpoint.readOnly} forces read-only mode. */
+    public boolean isReadOnlyForcedBySystemProperty() {
+        return Endpoint.READ_ONLY;
+    }
+
+    /**
+     * Whether the MCP server runs in read-only mode: the system property
+     * {@code io.jenkins.plugins.mcp.server.Endpoint.readOnly=true} forces it on, otherwise the checkbox on
+     * the system configuration page (or {@code unclassified.mcpServer.readOnly} in JCasC) decides. The
+     * property cannot switch read-only mode off.
+     */
+    public static boolean isReadOnlyModeEnabled() {
+        if (Endpoint.READ_ONLY) {
+            return true;
+        }
+        McpServerConfiguration configuration = get();
+        return configuration != null && configuration.isReadOnly();
     }
 
     /** Returns {@code configured}, or the default with a warning when it is negative. */

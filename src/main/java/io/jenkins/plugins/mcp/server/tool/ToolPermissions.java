@@ -82,7 +82,12 @@ public final class ToolPermissions {
         return required.stream().anyMatch(permission -> acl.hasPermission2(auth, permission));
     }
 
-    /** Whether a caller may see and call a tool. A tool with no entry needs no permission. */
+    /**
+     * Whether a caller may see and call a tool. A tool with no entry needs no permission.
+     *
+     * @deprecated Use {@link ToolAccessPolicy#isVisible}, which also applies read-only mode.
+     */
+    @Deprecated
     public static boolean isVisible(
             String toolName, @Nullable Authentication auth, Map<String, List<Permission>> toolPermissions) {
         return isAllowed(auth, toolPermissions.getOrDefault(toolName, List.of()));
