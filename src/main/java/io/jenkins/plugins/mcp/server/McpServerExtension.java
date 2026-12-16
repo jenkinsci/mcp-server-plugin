@@ -33,6 +33,13 @@ import java.util.Collections;
 import java.util.List;
 import jenkins.model.Jenkins;
 
+/**
+ * Adds tools, prompts and resources to the MCP server.
+ *
+ * <p>The {@code McpSyncServerExchange} handed to the handlers below is null on {@code /mcp-server/stateless}
+ * and for MCP 2026-07-28 clients on {@code /mcp-server/mcp}, because those requests have no session. Check
+ * for null before using it.
+ */
 public interface McpServerExtension extends ExtensionPoint {
 
     default List<McpServerFeatures.SyncToolSpecification> getSyncTools() {

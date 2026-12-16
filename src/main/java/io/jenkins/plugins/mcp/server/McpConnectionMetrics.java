@@ -95,7 +95,7 @@ public class McpConnectionMetrics {
     /**
      * Handles GET requests to the metrics endpoint.
      * Requires authentication (checks Jenkins.READ permission).
-     * This method is called directly from the HttpServletFilter.
+     * Called from {@link Endpoint#doDynamic} after servlet filters have run.
      *
      * @param response the HTTP response to send
      * @throws IOException if writing the response fails
@@ -122,6 +122,9 @@ public class McpConnectionMetrics {
         responseJson.put("sseConnectionsTotal", sseConnectionsTotal.get());
         responseJson.put("sseConnectionsActive", sseConnectionsActive.get());
         responseJson.put("streamableRequestsTotal", streamableRequestsTotal.get());
+        // Left out when the count isn't available.
+        StreamableSessionGauge.activeSessions()
+                .ifPresent(sessions -> responseJson.put("streamableSessionsActive", sessions));
         responseJson.put("connectionErrorsTotal", connectionErrorsTotal.get());
 
         Duration uptime = Duration.between(startTime, Instant.now());

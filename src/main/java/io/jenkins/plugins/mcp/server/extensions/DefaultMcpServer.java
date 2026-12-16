@@ -30,6 +30,8 @@ import static io.jenkins.plugins.mcp.server.extensions.util.JenkinsUtil.getBuild
 import static io.jenkins.plugins.mcp.server.extensions.util.ParameterValueFactory.createParameterValue;
 
 import hudson.Extension;
+import hudson.ExtensionList;
+import hudson.model.AbstractBuild;
 import hudson.model.AbstractItem;
 import hudson.model.Action;
 import hudson.model.AdministrativeMonitor;
@@ -51,6 +53,8 @@ import io.jenkins.plugins.mcp.server.annotation.Tool;
 import io.jenkins.plugins.mcp.server.annotation.ToolParam;
 import io.jenkins.plugins.mcp.server.tool.JenkinsMcpContext;
 import jakarta.annotation.Nullable;
+import jakarta.servlet.ServletException;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -58,6 +62,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import jenkins.health.HealthCheck;
 import jenkins.model.Jenkins;
 import jenkins.model.ParameterizedJobMixIn;
 import jenkins.model.queue.QueueItem;
@@ -66,6 +71,7 @@ import lombok.Data;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.jenkinsci.plugins.workflow.cps.replay.ReplayAction;
+import org.jenkinsci.plugins.workflow.job.WorkflowRun;
 import org.kohsuke.stapler.export.Exported;
 
 @Extension
@@ -73,6 +79,88 @@ import org.kohsuke.stapler.export.Exported;
 public class DefaultMcpServer implements McpServerExtension {
 
     public static final String FULL_NAME = "fullName";
+
+    public static boolean isWorkflowJobPluginInstalled() {
+        var plugin = Jenkins.get().getPluginManager().getPlugin("workflow-job");
+        return plugin != null && plugin.isActive();
+    }
+
+    /** What happened when cancelBuild was called. */
+    public enum CancelStatus {
+        STOP_REQUESTED,
+        CANCELLED,
+        NOT_RUNNING,
+        NOT_FOUND,
+        NO_PERMISSION,
+        NOT_SUPPORTED
+    }
+
+    @Tool(
+            description =
+                    "Cancel a running build (give jobFullName and buildNumber) or an entry in the Jenkins queue "
+                            + "(give queueId only). Returns one of: "
+                            + "STOP_REQUESTED (the build was asked to stop, Jenkins may take some time to actually stop it, "
+                            + "e.g. while a Pipeline runs its cleanup, so use getBuild to check whether it is still building "
+                            + "and call this tool again if needed), CANCELLED (the queue item was removed), "
+                            + "NOT_RUNNING (the build has already finished), NOT_FOUND (no such job, build or queue item), "
+                            + "NO_PERMISSION (you are not allowed to cancel it), NOT_SUPPORTED (this kind of build cannot be stopped).")
+    public CancelStatus cancelBuild(
+            @Nullable
+                    @ToolParam(
+                            description = "Job full name of the Jenkins job (e.g., 'folder/job-name')",
+                            required = false)
+                    String jobFullName,
+            @Nullable @ToolParam(description = "Build number of the build to stop", required = false)
+                    Integer buildNumber,
+            @Nullable @ToolParam(description = "Id of the queue item to cancel", required = false) Long queueId)
+            throws ServletException, IOException {
+        boolean hasJob = jobFullName != null && !jobFullName.isEmpty();
+        if (queueId != null) {
+            if (hasJob || buildNumber != null) {
+                throw new IllegalArgumentException("Give either queueId, or jobFullName and buildNumber, not both");
+            }
+            Queue queue = Jenkins.get().getQueue();
+            var queueItem = queue.getItem(queueId);
+            if (queueItem == null || !queueItem.getTask().hasReadPermission()) {
+                return CancelStatus.NOT_FOUND;
+            }
+            if (!queueItem.hasCancelPermission()) {
+                return CancelStatus.NO_PERMISSION;
+            }
+            // false means the item left the queue in the meantime
+            return queue.cancel(queueItem) ? CancelStatus.CANCELLED : CancelStatus.NOT_FOUND;
+        }
+        if (!hasJob || buildNumber == null) {
+            throw new IllegalArgumentException("Give either queueId, or jobFullName and buildNumber");
+        }
+        var job = Jenkins.get().getItemByFullName(jobFullName, Job.class);
+        if (job == null) {
+            return CancelStatus.NOT_FOUND;
+        }
+        if (!job.hasPermission(Item.CANCEL)) {
+            return CancelStatus.NO_PERMISSION;
+        }
+
+        var build = job.getBuildByNumber(buildNumber);
+        if (build == null) {
+            return CancelStatus.NOT_FOUND;
+        }
+        if (!build.isBuilding()) {
+            return CancelStatus.NOT_RUNNING;
+        }
+        if (build instanceof AbstractBuild<?, ?> ab) {
+            if (ab.getExecutor() == null && ab.getOneOffExecutor() == null) {
+                // still marked as building, but there is nothing left to stop
+                return CancelStatus.NOT_RUNNING;
+            }
+            ab.doStop();
+        } else if (isWorkflowJobPluginInstalled() && build instanceof WorkflowRun wr) {
+            wr.doStop();
+        } else {
+            return CancelStatus.NOT_SUPPORTED;
+        }
+        return CancelStatus.STOP_REQUESTED;
+    }
 
     @Tool(
             description = "Get a specific build or the last build of a Jenkins job",
@@ -113,16 +201,48 @@ public class DefaultMcpServer implements McpServerExtension {
     @AllArgsConstructor
     public static class MCPCause extends Cause {
         private String addr;
+        private String userId;
+
+        public MCPCause(String addr) {
+            this(addr, null);
+        }
 
         @Exported(visibility = 3)
         public String getAddr() {
             return this.addr;
         }
 
+        /**
+         * The Jenkins user who initiated the MCP request, when available.
+         *
+         * <p>The MCP cause precedes the standard {@link Cause.UserIdCause} in the build's cause list.
+         * Exporting the same user ID here preserves the identity expected by existing Pipelines that
+         * inspect the first cause, without changing cause ordering or removing the dedicated user cause.
+         */
+        @Exported(visibility = 3)
+        public String getUserId() {
+            return this.userId;
+        }
+
+        /** The initiating user's current Jenkins display name, when available. */
+        @Exported(visibility = 3)
+        public String getUserName() {
+            if (userId == null) {
+                return null;
+            }
+            User user = User.getById(userId, false);
+            return user != null ? user.getDisplayName() : userId;
+        }
+
         @Override
         public String getShortDescription() {
             return "Triggered via MCP Client from " + addr;
         }
+    }
+
+    private static CauseAction createMcpCauseAction(String remoteAddr) {
+        var userCause = new Cause.UserIdCause();
+        return new CauseAction(new MCPCause(remoteAddr, userCause.getUserId()), userCause);
     }
 
     @Tool(description = "Trigger a build for a Jenkins job", treePruneSupported = true)
@@ -138,10 +258,13 @@ public class DefaultMcpServer implements McpServerExtension {
 
         if (job != null) {
             job.checkPermission(Item.BUILD);
+            // Queue#schedule2 does not check this, unlike the Build Now button and the REST API
+            if (!job.isBuildable()) {
+                throw new IllegalStateException(jobFullName + " is not buildable (it may be disabled)");
+            }
             var remoteAddr = JenkinsMcpContext.get().getHttpServletRequest().getRemoteAddr();
-            CauseAction action = new CauseAction(new MCPCause(remoteAddr), new Cause.UserIdCause());
             List<Action> actions = new ArrayList<>();
-            actions.add(action);
+            actions.add(createMcpCauseAction(remoteAddr));
 
             if (job.isParameterized() && job instanceof Job j) {
                 ParametersDefinitionProperty parametersDefinition =
@@ -310,6 +433,40 @@ public class DefaultMcpServer implements McpServerExtension {
         } else {
             map.put("Root URL Status", "OK");
         }
+
+        // Query HealthCheck extensions
+        var healthChecks = new ArrayList<Map<String, Object>>();
+        var failingHealthChecks = new ArrayList<String>();
+        boolean allHealthChecksPassed = true;
+
+        for (HealthCheck healthCheck : ExtensionList.lookup(HealthCheck.class)) {
+            var checkData = new HashMap<String, Object>();
+            String checkName = healthCheck.getName();
+            checkData.put("name", checkName);
+            try {
+                boolean passed = healthCheck.check();
+                checkData.put("healthy", passed);
+                if (!passed) {
+                    allHealthChecksPassed = false;
+                    failingHealthChecks.add(checkName);
+                }
+            } catch (Exception e) {
+                allHealthChecksPassed = false;
+                checkData.put("healthy", false);
+                checkData.put(
+                        "error",
+                        e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+                failingHealthChecks.add(checkName);
+            }
+            healthChecks.add(checkData);
+        }
+
+        map.put("Healthy", allHealthChecksPassed);
+        map.put("Health checks", healthChecks);
+        if (!allHealthChecksPassed) {
+            map.put("Failing health checks", failingHealthChecks);
+        }
+
         return map;
     }
 
@@ -336,7 +493,7 @@ public class DefaultMcpServer implements McpServerExtension {
 
     @Tool(
             description =
-                    "Rebuild a Jenkins build: re-run with the same parameters (and for Pipeline jobs, the same script when possible). Returns the queue item for the new build.",
+                    "Rebuild a Jenkins build: re-run it with the same parameters and the same trigger causes (for example a GitLab or GitHub webhook), like the Rebuild button. To re-run the original Pipeline script, use getReplayScripts and replayBuild. Returns the queue item for the new build.",
             treePruneSupported = true)
     public QueueItem rebuildBuild(
             @ToolParam(description = "Full path of the Jenkins job (e.g., 'folder/job-name')") String jobFullName,
@@ -353,27 +510,26 @@ public class DefaultMcpServer implements McpServerExtension {
         Job<?, ?> job = run.getParent();
         job.checkPermission(Item.BUILD);
 
-        ReplayAction replayAction = run.getAction(ReplayAction.class);
-        if (replayAction != null && replayAction.isRebuildEnabled()) {
-            Queue.Item item =
-                    replayAction.run2(replayAction.getOriginalScript(), replayAction.getOriginalLoadedScripts());
-            return item != null ? (QueueItem) item : null;
-        }
+        // Like the Rebuilder plugin: keep the original causes (a GitLab webhook cause tells the job what to
+        // build), but credit the new run to the MCP caller instead of whoever started the original.
+        // Not a Replay: ReplayAction.run2 drops the original causes and cannot be given others.
+        // A copied restart cause would make Declarative skip the stages before the restarted one.
+        var remoteAddr = JenkinsMcpContext.get().getHttpServletRequest().getRemoteAddr();
+        List<Cause> causes = new ArrayList<>(createMcpCauseAction(remoteAddr).getCauses());
+        run.getCauses().stream()
+                .filter(c -> !(c instanceof Cause.UserIdCause)
+                        && !(c instanceof MCPCause)
+                        && !c.getClass().getName().equals(RESTART_DECLARATIVE_CAUSE))
+                .forEach(causes::add);
 
         List<Action> actions = new ArrayList<>();
-        var remoteAddr = JenkinsMcpContext.get().getHttpServletRequest().getRemoteAddr();
-        actions.add(new CauseAction(new MCPCause(remoteAddr), new Cause.UserIdCause()));
-        ParametersAction paramsAction = run.getAction(ParametersAction.class);
-        if (paramsAction != null) {
-            actions.add(paramsAction);
-        }
-        var jobParam = Jenkins.get().getItemByFullName(jobFullName, ParameterizedJobMixIn.ParameterizedJob.class);
-        if (jobParam == null) {
-            return null;
-        }
-        var scheduleResult = Jenkins.get().getQueue().schedule2(jobParam, 0, actions);
-        return scheduleResult.getItem();
+        actions.add(new CauseAction(causes));
+        actions.addAll(run.getActions(ParametersAction.class));
+        return ParameterizedJobMixIn.scheduleBuild2(job, 0, actions.toArray(new Action[0]));
     }
+
+    private static final String RESTART_DECLARATIVE_CAUSE =
+            "org.jenkinsci.plugins.pipeline.modeldefinition.causes.RestartDeclarativePipelineCause";
 
     @Tool(
             description =

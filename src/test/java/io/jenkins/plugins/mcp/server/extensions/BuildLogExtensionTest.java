@@ -37,6 +37,7 @@ import com.jayway.jsonpath.DocumentContext;
 import com.jayway.jsonpath.JsonPath;
 import io.jenkins.plugins.mcp.server.junit.JenkinsMcpClientBuilder;
 import io.jenkins.plugins.mcp.server.junit.McpClientTest;
+import io.jenkins.plugins.mcp.server.junit.TestCrumbIssuerMcpExtension;
 import io.jenkins.plugins.mcp.server.junit.TestUtils;
 import io.jenkins.plugins.mcp.server.tool.ToolResponse;
 import io.modelcontextprotocol.client.McpSyncClient;
@@ -51,6 +52,7 @@ import net.minidev.json.JSONArray;
 import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
 import org.jenkinsci.plugins.workflow.job.WorkflowRun;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -58,6 +60,7 @@ import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 
 @WithJenkins
+@ExtendWith(TestCrumbIssuerMcpExtension.class)
 public class BuildLogExtensionTest {
     ObjectMapper objectMapper = new ObjectMapper();
 
@@ -238,6 +241,74 @@ public class BuildLogExtensionTest {
     }
 
     @McpClientTest
+    void testSearchBuildLogRejectsAnExpensivePattern(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        // A short pattern that never matches this line, but costs a lot to decide. The call should
+        // come back as an error rather than keep working.
+        String commaRichLine = "a,".repeat(30) + "X";
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "expensive-pattern-job");
+        project.setDefinition(new CpsFlowDefinition("echo '" + commaRichLine + "'", true));
+        project.scheduleBuild2(0).get();
+        await().atMost(10, SECONDS).until(() -> project.getLastBuild() != null);
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            Map<String, Object> params = new HashMap<>();
+            params.put("jobFullName", project.getFullName());
+            params.put("pattern", "(.*,){11}P");
+            params.put("useRegex", true);
+
+            long start = System.nanoTime();
+            var response = client.callTool(new McpSchema.CallToolRequest("searchBuildLog", params));
+            long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+
+            assertThat(response.isError()).isTrue();
+            assertThat(response.content()).hasSize(1);
+            assertThat(response.content().get(0))
+                    .isInstanceOfSatisfying(
+                            McpSchema.TextContent.class,
+                            text -> assertThat(text.text())
+                                    .contains("too expensive")
+                                    .contains("useRegex=false"));
+            // Generous for CI; the point is that it returns at all.
+            assertThat(elapsedMs).isLessThan(30_000L);
+        }
+    }
+
+    @McpClientTest
+    void testSearchBuildLogRejectsAnOverlongPattern(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "overlong-pattern-job");
+        project.setDefinition(new CpsFlowDefinition("echo 'hello'", true));
+        project.scheduleBuild2(0).get();
+        await().atMost(10, SECONDS).until(() -> project.getLastBuild() != null);
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            Map<String, Object> params = new HashMap<>();
+            params.put("jobFullName", project.getFullName());
+            // Deeply nested patterns are slow to compile, so length is capped first.
+            params.put("pattern", "(".repeat(600) + "a" + ")".repeat(600));
+            params.put("useRegex", true);
+
+            var response = client.callTool(new McpSchema.CallToolRequest("searchBuildLog", params));
+
+            assertThat(response.isError()).isTrue();
+            assertThat(response.content().get(0))
+                    .isInstanceOfSatisfying(
+                            McpSchema.TextContent.class,
+                            text -> assertThat(text.text()).contains("too long"));
+
+            // The cap is only about compiling a regex, so plain text is unaffected.
+            Map<String, Object> literalParams = new HashMap<>();
+            literalParams.put("jobFullName", project.getFullName());
+            literalParams.put("pattern", "z".repeat(1200));
+            literalParams.put("useRegex", false);
+
+            var literalResponse = client.callTool(new McpSchema.CallToolRequest("searchBuildLog", literalParams));
+            assertThat(literalResponse.isError()).isFalse();
+        }
+    }
+
+    @McpClientTest
     void testSearchBuildLogWithRegex(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
             throws Exception {
         WorkflowJob project = jenkins.createProject(WorkflowJob.class, "regex-test-job");
@@ -267,6 +338,68 @@ public class BuildLogExtensionTest {
                 assertThat((Boolean) contentMap.get("useRegex")).isTrue();
                 assertThat((Integer) contentMap.get("matchCount")).isGreaterThanOrEqualTo(2);
             });
+        }
+    }
+
+    /**
+     * Small models routinely send scalars as strings: "true" for a boolean, "1" for an integer. The call should
+     * still work, because the tool can read those just fine.
+     */
+    @McpClientTest
+    void testSearchBuildLogAcceptsScalarsSentAsStrings(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "string-scalars-job");
+        project.setDefinition(
+                new CpsFlowDefinition("echo 'Error 123'\n" + "echo 'Error 456'\n" + "echo 'Success'", true));
+        project.scheduleBuild2(0).get();
+        await().atMost(10, SECONDS).until(() -> project.getLastBuild() != null);
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            Map<String, Object> params = new HashMap<>();
+            params.put("jobFullName", project.getFullName());
+            params.put("buildNumber", "1");
+            params.put("pattern", "Error \\d+");
+            params.put("useRegex", "true");
+            params.put("ignoreCase", "false");
+            params.put("maxMatches", "1");
+            var response = client.callTool(new McpSchema.CallToolRequest("searchBuildLog", params));
+
+            assertThat(response.isError())
+                    .as("response: %s", response.content())
+                    .isFalse();
+            assertThat(response.content().get(0)).isInstanceOfSatisfying(McpSchema.TextContent.class, text -> {
+                var result = JsonPath.using(Configuration.defaultConfiguration())
+                        .parse(text.text())
+                        .read("$.result", Map.class);
+                assertThat((Boolean) result.get("useRegex")).isTrue();
+                assertThat((Boolean) result.get("ignoreCase")).isFalse();
+                // two lines match, so getting one back shows maxMatches was applied
+                assertThat((Integer) result.get("matchCount")).isEqualTo(1);
+            });
+        }
+    }
+
+    /** Lenient on types, not on meaning: a string that is not a boolean is still refused. */
+    @McpClientTest
+    void testSearchBuildLogStillRejectsAStringThatIsNotABoolean(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "not-a-boolean-job");
+        project.setDefinition(new CpsFlowDefinition("echo 'Error 123'", true));
+        project.scheduleBuild2(0).get();
+        await().atMost(10, SECONDS).until(() -> project.getLastBuild() != null);
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            Map<String, Object> params = new HashMap<>();
+            params.put("jobFullName", project.getFullName());
+            params.put("pattern", "Error");
+            params.put("useRegex", "maybe");
+            var response = client.callTool(new McpSchema.CallToolRequest("searchBuildLog", params));
+
+            assertThat(response.isError()).isTrue();
+            assertThat(response.content().get(0))
+                    .isInstanceOfSatisfying(
+                            McpSchema.TextContent.class,
+                            text -> assertThat(text.text()).contains("input validation failed"));
         }
     }
 
@@ -352,6 +485,46 @@ public class BuildLogExtensionTest {
             assertThat(toStringList(tail.get("lines"))).hasSize(3);
             assertThat(((Number) tail.get("totalLines")).longValue()).isEqualTo(total);
             assertThat(((Number) tail.get("endLine")).longValue()).isEqualTo(total);
+        }
+    }
+
+    @McpClientTest
+    void testEndRelativeReadFartherBackThanTheMaxLimit(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "far-tail-job");
+        project.setDefinition(new CpsFlowDefinition("for (int i = 1; i <= 30; i++) { echo \"LINE-\" + i }", true));
+        project.scheduleBuild2(0).get();
+        await().atMost(10, SECONDS).until(() -> project.getLastBuild() != null);
+
+        String maxLimit = BuildLogsExtension.class.getName() + ".limit.max";
+        String previous = System.clearProperty(maxLimit);
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            // The windows as they are while the max limit is larger than the log.
+            long[][] windows = {{-30, 5}, {-12, 5}, {-11, 5}, {-10, 5}, {-8, -5}, {Long.MIN_VALUE, 5}};
+            List<Map<String, Object>> expected = new ArrayList<>();
+            for (long[] w : windows) {
+                expected.add(getBuildLogResult(client, project.getFullName(), w[0], (int) w[1], null));
+            }
+            assertThat(toStringList(expected.get(0).get("lines"))).hasSize(5);
+            // A skip far before line 1 must not overflow: it reads from the top.
+            assertThat(((Number) expected.get(5).get("startLine")).longValue()).isEqualTo(1L);
+
+            // The max limit caps how many lines are returned, not how far from the end they may be.
+            System.setProperty(maxLimit, "10");
+            assertThat(toStringList(getBuildLogResult(client, project.getFullName(), 0L, -20, null)
+                            .get("lines")))
+                    .hasSize(10);
+            for (int i = 0; i < windows.length; i++) {
+                assertThat(getBuildLogResult(client, project.getFullName(), windows[i][0], (int) windows[i][1], null))
+                        .as("skip %d limit %d", windows[i][0], windows[i][1])
+                        .isEqualTo(expected.get(i));
+            }
+        } finally {
+            if (previous == null) {
+                System.clearProperty(maxLimit);
+            } else {
+                System.setProperty(maxLimit, previous);
+            }
         }
     }
 

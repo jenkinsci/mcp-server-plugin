@@ -36,6 +36,7 @@ import com.jayway.jsonpath.Configuration;
 import com.jayway.jsonpath.DocumentContext;
 import com.jayway.jsonpath.JsonPath;
 import hudson.model.BooleanParameterDefinition;
+import hudson.model.Cause;
 import hudson.model.ChoiceParameterDefinition;
 import hudson.model.ParametersDefinitionProperty;
 import hudson.model.Result;
@@ -43,6 +44,7 @@ import hudson.model.StringParameterDefinition;
 import hudson.security.FullControlOnceLoggedInAuthorizationStrategy;
 import io.jenkins.plugins.mcp.server.junit.JenkinsMcpClientBuilder;
 import io.jenkins.plugins.mcp.server.junit.McpClientTest;
+import io.jenkins.plugins.mcp.server.junit.TestCrumbIssuerMcpExtension;
 import io.jenkins.plugins.mcp.server.junit.TestUtils;
 import io.jenkins.plugins.mcp.server.tool.ToolResponse;
 import io.modelcontextprotocol.spec.McpSchema;
@@ -52,6 +54,7 @@ import java.util.Map;
 import java.util.stream.Stream;
 import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -59,6 +62,7 @@ import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 
 @WithJenkins
+@ExtendWith(TestCrumbIssuerMcpExtension.class)
 class DefaultMcpServerTest {
 
     public static Stream<Arguments> whoAmITestParameters() {
@@ -103,6 +107,28 @@ class DefaultMcpServerTest {
                 // security not enable, auth -> run triggered root is the king
                 Arguments.of(false, true, false, "COMPLETED", true));
         return TestUtils.appendMcpClientArgs(baseArgs);
+    }
+
+    @McpClientTest
+    void triggerBuildRefusesDisabledJob(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
+            throws Exception {
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "disabled-job");
+        project.setDefinition(new CpsFlowDefinition("", true));
+        project.setDisabled(true);
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            var response = client.callTool(
+                    new McpSchema.CallToolRequest("triggerBuild", Map.of("jobFullName", project.getFullName())));
+
+            jenkins.waitUntilNoActivityUpTo(MIN_1);
+            assertThat(project.getLastBuild()).isNull();
+            assertThat(response.isError()).isTrue();
+            assertThat(response.content())
+                    .first()
+                    .isInstanceOfSatisfying(
+                            McpSchema.TextContent.class,
+                            textContent -> assertThat(textContent.text()).contains("disabled-job is not buildable"));
+        }
     }
 
     @ParameterizedTest
@@ -160,6 +186,41 @@ class DefaultMcpServerTest {
             }
         }
         jenkins.waitUntilNoActivityUpTo(MIN_1);
+    }
+
+    @McpClientTest
+    void testMcpCauseExportsAuthenticatedUser(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
+            throws Exception {
+        enableSecurity(jenkins);
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "mcp-cause-user");
+        project.setDefinition(
+                new CpsFlowDefinition("echo \"mcp-user=${currentBuild.getBuildCauses()[0].userId}\"", true));
+
+        String encodedAuth = Base64.getEncoder().encodeToString("admin:admin".getBytes());
+        try (var client = jenkinsMcpClientBuilder
+                .jenkins(jenkins)
+                .requestCustomizer((builder, method, endpoint, body, context) ->
+                        builder.setHeader("Authorization", "Basic " + encodedAuth))
+                .build()) {
+            var response = client.callTool(
+                    new McpSchema.CallToolRequest("triggerBuild", Map.of("jobFullName", project.getFullName())));
+            assertThat(response.isError()).isFalse();
+        }
+
+        await().atMost(30, SECONDS)
+                .untilAsserted(() -> assertThat(project.getLastBuild()).isNotNull());
+        await().atMost(30, SECONDS)
+                .untilAsserted(
+                        () -> assertThat(project.getLastBuild().getResult()).isEqualTo(Result.SUCCESS));
+
+        assertThat(project.getLastBuild().getCauses())
+                .satisfiesExactly(
+                        cause -> assertThat(cause).isInstanceOfSatisfying(DefaultMcpServer.MCPCause.class, mcpCause -> {
+                            assertThat(mcpCause.getUserId()).isEqualTo("admin");
+                            assertThat(mcpCause.getUserName()).isEqualTo("admin");
+                        }),
+                        cause -> assertThat(cause).isInstanceOf(Cause.UserIdCause.class));
+        assertThat(project.getLastBuild().getLog()).contains("mcp-user=admin");
     }
 
     @McpClientTest
@@ -426,6 +487,8 @@ class DefaultMcpServerTest {
                             // This should not change
                             assertThat(contentMap).containsEntry("Full Queue Size", 0);
                             assertThat(contentMap).containsEntry("Quiet Mode", false);
+                            assertThat(contentMap).containsEntry("Healthy", true);
+                            assertThat(contentMap).containsKey("Health checks");
                         });
             }
         }

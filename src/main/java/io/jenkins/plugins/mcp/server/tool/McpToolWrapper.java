@@ -53,6 +53,7 @@ import io.modelcontextprotocol.server.McpSyncServerExchange;
 import io.modelcontextprotocol.spec.McpSchema;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.servlet.http.HttpServletRequest;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
 import java.lang.reflect.ParameterizedType;
@@ -71,6 +72,7 @@ import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.kohsuke.stapler.export.ExportedBean;
 import org.kohsuke.stapler.export.NamedPathPruner;
 import org.springframework.lang.Nullable;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.util.Assert;
 import org.springframework.util.StringUtils;
@@ -395,7 +397,7 @@ public class McpToolWrapper {
                         Jenkins.getAuthentication2().getName(),
                         request.arguments());
             }
-            var args = request.arguments();
+            var args = request.arguments() != null ? request.arguments() : Map.<String, Object>of();
             var methodArgs = Arrays.stream(method.getParameters())
                     .map(param -> {
                         var arg = args.get(param.getName());
@@ -424,15 +426,25 @@ public class McpToolWrapper {
             return toMcpResult(result, pruneTreeExpress);
 
         } catch (Exception e) {
-            var rootCauseMessage = ExceptionUtils.getRootCauseMessage(e);
-            if (rootCauseMessage.isEmpty()) {
-                rootCauseMessage = "Error invoking method: " + method.getName();
-            }
-            if (log.isDebugEnabled()) {
-                log.atError().setCause(e).log("Error invoking tool method: {}: {}", method.getName(), rootCauseMessage);
+            // method.invoke() wraps whatever the tool threw
+            boolean fromToolInvocation = e instanceof InvocationTargetException ite && ite.getCause() != null;
+            Throwable cause = fromToolInvocation ? e.getCause() : e;
+            String message;
+            if (cause instanceof AccessDeniedException && StringUtils.hasText(cause.getMessage())) {
+                message = "AccessDeniedException: " + cause.getMessage();
+                log.debug("Tool '{}' failed: {}", getToolName(), message, e);
+            } else if (fromToolInvocation && isCallerFacing(cause) && StringUtils.hasText(cause.getMessage())) {
+                message = cause.getMessage();
+                log.debug("Tool '{}' failed: {}", getToolName(), message, e);
+            } else {
+                // probably a bug or argument conversion failure: log the details, don't send them to the client
+                log.warn("Tool '{}' failed unexpectedly", getToolName(), e);
+                message = "Tool '" + getToolName() + "' failed because of an internal error."
+                        + " Check that the arguments match the tool's input schema."
+                        + " More details are in the Jenkins log.";
             }
             ToolResponse toolResponse = new ToolResponse.ToolResponseBuilder()
-                    .message(rootCauseMessage)
+                    .message(message)
                     .status(ToolResponse.Status.FAILED)
                     .build();
 
@@ -440,6 +452,45 @@ public class McpToolWrapper {
                     .isError(true)
                     .addTextContent(toJson(toolResponse))
                     .build();
+        }
+    }
+
+    /** Exceptions that tools throw on purpose, with a message for the caller. */
+    private static boolean isCallerFacing(Throwable t) {
+        return t instanceof IllegalArgumentException || t instanceof IllegalStateException;
+    }
+
+    /**
+     * Runs {@code action} as the caller stored on the MCP request, after requiring {@link Jenkins#READ}.
+     *
+     * <p>Annotation-backed tools do this in {@link #call(McpTransportContext, McpSchema.CallToolRequest)}.
+     * Programmatic {@code McpServerExtension#getSyncTools()} handlers must use this entry point as well:
+     * SSE message handling is offloaded to another thread, where the servlet security context is anonymous.
+     * An {@link AccessDeniedException} from the permission check becomes an error tool result, matching
+     * annotation-backed tools.
+     */
+    public static McpSchema.CallToolResult callWithCapturedAuth(
+            McpTransportContext context, Supplier<McpSchema.CallToolResult> action) {
+        Authentication authn = tryGetAuthentication(context);
+        try (var ignored = switchTo(authn)) {
+            Jenkins.get().checkPermission(Jenkins.READ);
+            return action.get();
+        } catch (Exception e) {
+            Throwable root = ExceptionUtils.getRootCause(e);
+            if (e instanceof AccessDeniedException || root instanceof AccessDeniedException) {
+                String message = ExceptionUtils.getRootCauseMessage(e);
+                if (message.isEmpty()) {
+                    message = "Access denied";
+                }
+                return McpSchema.CallToolResult.builder()
+                        .isError(true)
+                        .addTextContent(message)
+                        .build();
+            }
+            if (e instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new IllegalStateException(e);
         }
     }
 

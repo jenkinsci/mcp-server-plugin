@@ -16,7 +16,15 @@ The MCP (Model Context Protocol) Server Plugin for Jenkins implements the server
 
 ## MCP SDK Version
 
-This MCP Server is based on the MCP Java SDK version 0.17.2, which implements the MCP specification version 2025-06-18.
+This MCP Server is built on the MCP Java SDK 2.2.1. Each endpoint speaks these MCP versions:
+
+| Endpoint | MCP versions |
+|----------|--------------|
+| `/mcp-server/mcp` (Streamable HTTP) | 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 |
+| `/mcp-server/stateless` | 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 |
+| `/mcp-server/sse` (deprecated by the spec) | 2024-11-05 |
+
+Old and new clients share the same URL. A 2026-07-28 client sends its version in the `MCP-Protocol-Version` header on every request, and that is how the plugin tells them apart. Older clients start with `initialize` as before. Turning off `/mcp` or `/stateless` with the properties below turns off every version on that URL, 2026-07-28 included.
 
 ## Getting Started
 
@@ -29,9 +37,47 @@ The MCP Server plugin automatically sets up necessary endpoints and tools upon i
 The following system properties can be used to configure the MCP Server plugin:
 
 - hard limit on max number of log lines to return with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.limit.max=10000` (default 10000)
+- longest `searchBuildLog` pattern accepted with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.pattern.maxLength=1000` (default 1000 characters)
+- how many characters one `searchBuildLog` regex may read from a single log line before the search is abandoned, with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.pattern.maxReadsPerLine=10000000` (default 10,000,000)
+- how long one `searchBuildLog` call may scan before it stops and returns the matches found so far (flagged with `timedOut`), with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.search.timeoutSeconds=600` (default 600 seconds, 0 turns it off)
 - disable stateless endpoint with `io.jenkins.plugins.mcp.server.Endpoint.disableMcpStateless=true` (default false)
 - disable SSE endpoint with `io.jenkins.plugins.mcp.server.Endpoint.disableMcpSse=true` (default false)
 - disable streamable HTTP endpoint with `io.jenkins.plugins.mcp.server.Endpoint.disableMcpStreamable=true` (default false)
+- allow anonymous MCP clients to skip the CSRF crumb with `io.jenkins.plugins.mcp.server.Endpoint.allowUnauthenticatedMcp=true` (default false)
+- reclaim idle Streamable HTTP sessions with `io.jenkins.plugins.mcp.server.Endpoint.sessionSweepInterval=1800` (seconds, default 1800, 0 disables)
+- customize the MCP server name reported in `serverInfo` with `io.jenkins.plugins.mcp.server.Endpoint.serverName=My Jenkins` (default `Jenkins MCP Server Plugin`)
+- longest server `instructions` text sent to clients with `io.jenkins.plugins.mcp.server.McpServerConfiguration.maxInstructionsLength=10000` (default 10,000 characters; see [Server instructions](#server-instructions))
+
+> [!WARNING]
+> `io.jenkins.plugins.mcp.server.Endpoint.allowUnauthenticatedMcp=true` weakens CSRF protection. MCP POSTs that send an `Authorization` header are exempt from the crumb, because a page on another site cannot add that header. Anonymous and session-cookie clients are not exempt unless this property is set. With it on, those POSTs rely on the Origin check, which allows a missing `Origin` and does nothing when the Jenkins root URL is unset. Leave the property `false` on any controller that browsers or anonymous users can reach. `mvn hpi:run` sets it so a local development controller accepts an MCP client without a crumb.
+
+#### Server instructions
+
+Under **Manage Jenkins > System > MCP Server**, the **Instructions** field sets the `instructions` text
+that the server returns in its `initialize` result. MCP clients may add it to the model's context, so it
+suits site-wide guidance such as which jobs to use or when a build may be started. The same field is
+available in Configuration as Code:
+
+```yaml
+unclassified:
+  mcpServer:
+    instructions: |
+      This server controls the CI Jenkins.
+      Read job and build data before you start a build.
+```
+
+When the field is empty, the `initialize` result has no `instructions` key. Text longer than
+`maxInstructionsLength` is cut to that length and a warning is logged. The servers read the value when
+they handle their first request, so a change takes effect after Jenkins restarts.
+
+#### Search pattern cost
+
+`searchBuildLog` runs your regular expression against every line of a build log, and some patterns
+cost far more than their length suggests, because Java's regex engine backtracks.
+
+Each match therefore gets a budget of character reads, and a search that runs past it stops with an
+error instead of carrying on. The budget is generous on purpose, so you are unlikely to meet it. If
+you do, simplify the pattern or search for plain text with `useRegex=false`, which has no budget.
 
 #### Origin header validation
 
@@ -65,7 +111,22 @@ io.jenkins.plugins.mcp.server.Endpoint.keepAliveInterval=30
 Set to `0` to disable keep-alive messages (not recommended for SSE).
 
 > [!NOTE]
-> A ping is only delivered when there is an open server→client stream. SSE always has one. Streamable HTTP only has one while the client keeps a long-lived GET stream open; for a plain POST request/response client there is no stream to ping, so this setting has no effect.
+> A ping is only delivered when there is an open server→client stream. SSE always has one. Streamable HTTP only has one while the client keeps a long-lived GET stream open; for a plain POST request/response client there is no stream to ping, so this setting has no effect. Those clients are covered by [Idle Session Cleanup](#idle-session-cleanup) instead.
+
+#### Idle Session Cleanup
+
+A **Streamable HTTP** session outlives the connection it was created on, because the protocol lets a client reconnect to a session it was disconnected from. A client that disappears without sending `DELETE /mcp-server/mcp` therefore leaves its session behind, along with the socket and servlet async context behind it. Left alone, those pile up until the controller runs out of file descriptors.
+
+The server reclaims them: a session with no open stream that has gone a full interval without a request is closed and dropped. The interval defaults to 30 minutes, so a stranded session lives for 30 to 60 minutes.
+
+You can configure it with the system property:
+```
+io.jenkins.plugins.mcp.server.Endpoint.sessionSweepInterval=1800
+```
+
+Set to `0` to keep sessions until the client deletes them or Jenkins restarts. That is the old behaviour, and it leaks.
+
+A client whose session was reclaimed gets `404` on its next request and should start a new one with `initialize`, which is what the protocol asks of it. To watch the cleanup, add a Jenkins log recorder at `DEBUG` on `io.modelcontextprotocol.server.transport.HttpServletStreamableServerTransportProvider` and look for `Evicting idle session`, or read `streamableSessionsActive` from the [metrics endpoint](#metrics-endpoint).
 
 #### Health Endpoint
 
@@ -91,6 +152,8 @@ Response format:
 }
 ```
 
+`activeConnections` counts the open SSE connections plus the Streamable HTTP sessions the server is holding.
+
 **Recommended client usage:**
 - Poll the health endpoint periodically (e.g., every 10-30 seconds)
 - When the endpoint returns 503 or becomes unreachable, prepare for reconnection
@@ -109,15 +172,20 @@ This endpoint requires authentication (standard Jenkins permissions) and provide
   "sseConnectionsTotal": 42,
   "sseConnectionsActive": 3,
   "streamableRequestsTotal": 150,
+  "streamableSessionsActive": 4,
   "connectionErrorsTotal": 2,
   "uptimeSeconds": 3600,
   "startTime": "2025-01-28T10:00:00Z"
 }
 ```
 
+`streamableSessionsActive` is the number of Streamable HTTP sessions the server is currently holding. It is left out when the streamable endpoint is disabled or has not served a request yet.
+
 #### Graceful Shutdown
 
 When Jenkins shuts down, the health endpoint will return `503 Service Unavailable` with a brief grace period before full termination. This allows clients to detect the shutdown and prepare for reconnection.
+
+The wait is 5 seconds by default. Change it with `-Dio.jenkins.plugins.mcp.server.HealthEndpoint.shutdownGracePeriodSeconds=<seconds>`, or set it to `0` to skip it.
 
 #### Transport Recommendation
 
@@ -271,14 +339,16 @@ Store the encoded credential in a secure location for later use.
 }
 ```
 #### Copilot Configuration
-Copilot doesn't work well with the Streamable transport as of now, and I'm still investigating the issues. Please continue to use the SSE endpoint.
+
+I tested GitHub Copilot Chat in VS Code with the Streamable HTTP endpoint, and it successfully called the Jenkins `getStatus` tool. The Copilot CLI and desktop app have not been tested.
+
 ```json
 {
   "mcp": {
     "servers": {
       "jenkins": {
-        "type": "sse",
-        "url": "https://jenkins-host/mcp-server/sse",
+        "type": "http",
+        "url": "https://jenkins-host/mcp-server/mcp",
         "headers": {
           "Authorization": "Basic <user:token base64>"
         }
@@ -287,22 +357,24 @@ Copilot doesn't work well with the Streamable transport as of now, and I'm still
   }
 }
 ```
+
 Streamable example:
 ```json
 {
-  "servers": {
-    "jenkins": {
-      "type": "http",
-      "url": "http://jenkins-host/mcp-server/mcp",
-      "requestInit": {
-        "headers": {
-          "Authorization": "Basic <user:token base64>"
+  "servers":{
+    "jenkins":{
+      "type":"http",
+      "url":"http://jenkins-host/mcp-server/mcp",
+      "requestInit":{
+        "headers":{
+          "Authorization":"Basic <user:token base64>"
         }
       }
     }
   }
 }
 ```
+
 #### Windsurf Configuration
 ```json
 {
@@ -377,6 +449,7 @@ For clients that prefer stateless communication without session management:
 The plugin provides the following built-in tools for interacting with Jenkins:
 
 #### Job Management
+- `createPipeline`: Create a new sandboxed Jenkins pipeline job (requires the Pipeline: Job and Pipeline: Groovy plugins). Required parameters: `jobName` (name or full path of the pipeline) and `pipelineScript` (Jenkins pipeline script). Parent folders must already exist. If a job with the provided name already exists, an error is returned.
 - `getJob`: Get a Jenkins job by its full path.
 - `getJobs`: Get a paginated list of Jenkins jobs, sorted by name.
 - `triggerBuild`: Trigger a build of a job.
@@ -401,16 +474,18 @@ The plugin provides the following built-in tools for interacting with Jenkins:
   This tool returns a queue item if the job is successfully scheduled. You can use the returned queue item ID with the `getQueueItem` tool.
 
 - `getQueueItem`: Get information about a queued item using its ID.
+- `cancelBuild`: Cancel a running build or an item in the queue.
 
 #### Build Information
 - `getBuild`: Retrieve a specific build or the last build of a Jenkins job.
 - `updateBuild`: Update build display name and/or description.
 - `getBuildLog`: Retrieve log lines with pagination for a specific build or the last build. Supports forward reads, end-relative reads (negative `skip`/`limit`), and cursor pagination: every response carries a `nextCursor` you can pass back as `cursor` to keep reading without re-scanning from the top. The cursor is tied to the `(job, buildNumber)` it was issued for and is rejected if used against a different build. `totalLines` is exact for end-relative reads and `-1` for forward/cursor reads (which stop as soon as they have enough lines, so the total is never computed). Reads a non-blocking snapshot, so it returns promptly even while a build is still running. If `nextCursor` is set but `hasMoreContent` is false, you've read everything written so far and the build is still going; hold onto the cursor and call again later to pick up whatever was appended in between.
 - `searchBuildLog`: Search for log lines matching a pattern (string or regex) in build logs. Reads a non-blocking snapshot (returns promptly for in-progress builds) and stops scanning early once `maxMatches` is reached.
-- `rebuildBuild`: Re-run a build with the same parameters. For Pipeline jobs with Replay support, uses the original script; for other parameterized jobs, schedules a new build with the same parameters. Optional `buildNumber`; defaults to the last build. Returns the queue item for the new build.
+- `rebuildBuild`: Re-run a build with the same parameters and the same trigger causes (for example a GitLab or GitHub webhook cause), like the Rebuild button. The new run is credited to the MCP caller, not to the user who started the original. Pipeline jobs run their current script (for a multibranch job, the current head of the branch); to re-run the original script, use `getReplayScripts` and `replayBuild`. Optional `buildNumber`; defaults to the last build. Returns the queue item for the new build.
 - `getReplayScripts`: Return the main script and loaded scripts of a replayable Pipeline build. Use this to inspect or modify script before calling `replayBuild`. Fails for non-Pipeline jobs. Optional `buildNumber`; defaults to the last build.
 - `replayBuild`: Run a Pipeline build again with a modified script. Provide `mainScript` (required) and optionally `loadedScripts`. Optional `buildNumber`; defaults to the last build. Fails if the build is not replayable or replay is not allowed (e.g. permissions or sandbox).
-- `getTestResults`: Retrieve test results of a specific build or the last build.
+- `getTestResults`: Retrieve test results of a specific build or the last build. Returns a compact summary by default (`summary=true`): the build number, the total/fail/skip/pass counts, how many tests were flaky, and one entry per failing test with its class name, test name, failure message (cut to 512 characters — the head of the stack trace is used when the test reported no message) and `age`, the number of consecutive builds it has been failing. Pass `summary=false` for the full junit records, which include each test's `stdout`, `stderr` and error stack trace and can run to several megabytes on a build with many failures. Pass `onlyFailingTests=true` to get those full records for the failing tests only — omitting `summary` while passing `onlyFailingTests=true` resolves `summary` to `false`, since asking for the failing tests on their own is taken as asking for their detail.
+- `getFlakyFailures`: Retrieve the flaky failures of a specific build or the last build — tests that failed and then passed on a retry. Also returns a compact summary by default: the build number, how many tests were flaky and how many attempts failed, plus each test's class name, test name and the message and type of every flaky attempt. Pass `summary=false` for each attempt's stack trace, `stdout` and `stderr`.
 
 #### SCM Integration
 - `getJobScm`: Retrieve SCM configurations of a Jenkins job.
@@ -478,6 +553,8 @@ To add new MCP tools or functionalities:
 1. Create a class implementing `McpServerExtension`.
 2. Use `@Tool` to expose methods as MCP tools.
 3. Use `@ToolParam` to define and describe tool parameters.
+
+If you return handlers from `getSyncTools()`, `getSyncPrompts()` or `getSyncResources()`, their `McpSyncServerExchange` is null on `/mcp-server/stateless` and for 2026-07-28 clients on `/mcp-server/mcp`. Those requests have no session, so check for null before you use it.
 
 Example:
 

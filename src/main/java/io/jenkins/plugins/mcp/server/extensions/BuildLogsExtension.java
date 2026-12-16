@@ -36,13 +36,18 @@ import hudson.model.Run;
 import io.jenkins.plugins.mcp.server.McpServerExtension;
 import io.jenkins.plugins.mcp.server.annotation.Tool;
 import io.jenkins.plugins.mcp.server.annotation.ToolParam;
+import io.jenkins.plugins.mcp.server.extensions.util.BoundedCharSequence;
 import io.jenkins.plugins.mcp.server.extensions.util.SlidingWindow;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.FilterOutputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -58,6 +63,30 @@ import lombok.extern.slf4j.Slf4j;
 @Extension
 @Slf4j
 public class BuildLogsExtension implements McpServerExtension {
+
+    /** Longest regex we will try to compile. Real patterns are short; long ones are slow to compile. */
+    static final int MAX_PATTERN_LENGTH =
+            SystemProperties.getInteger(BuildLogsExtension.class.getName() + ".pattern.maxLength", 1000);
+
+    /**
+     * How many characters one regex match may read from a log line before we give up on it.
+     *
+     * <p>Some patterns cost far more than their length suggests, because Java's regex engine
+     * backtracks. Running out fails the whole search, so one call costs at most one budget.
+     *
+     * <p>Ten million is generous on purpose: an everyday pattern uses about three reads per
+     * character, so this only bites well past any log line you are likely to see.
+     */
+    static final long MAX_MATCH_READS_PER_LINE =
+            SystemProperties.getLong(BuildLogsExtension.class.getName() + ".pattern.maxReadsPerLine", 10_000_000L);
+
+    /**
+     * How long one searchBuildLog call may scan, in seconds. After that it stops and returns what it
+     * found so far. Nothing interrupts a search when the client goes away, so this is what frees the
+     * thread on a huge log. Zero or less turns the limit off.
+     */
+    static final long SEARCH_TIMEOUT_SECONDS =
+            SystemProperties.getLong(BuildLogsExtension.class.getName() + ".search.timeoutSeconds", 600L);
 
     @Tool(
             description =
@@ -114,7 +143,14 @@ public class BuildLogsExtension implements McpServerExtension {
                         // sees them; only unexpected failures get swallowed below.
                         throw e;
                     } catch (Exception e) {
-                        log.error("Error reading log for job {} build {}", jobFullName, buildNumber, e);
+                        // A cancelled call is not an error. Other InterruptedIOExceptions, like a socket
+                        // timeout, still are.
+                        if (e instanceof InterruptedIOException
+                                && Thread.currentThread().isInterrupted()) {
+                            log.debug("Log read cancelled for job {} build {}", jobFullName, buildNumber);
+                        } else {
+                            log.error("Error reading log for job {} build {}", jobFullName, buildNumber, e);
+                        }
                         return null;
                     }
                 })
@@ -124,7 +160,9 @@ public class BuildLogsExtension implements McpServerExtension {
     @Tool(
             description =
                     "Search for log lines matching a pattern in a specific build or the last build of a Jenkins job. "
-                            + "Returns matching lines with their line numbers and context.",
+                            + "Returns matching lines with their line numbers and context. "
+                            + "If 'timedOut' is true, the search ran out of time before the end of the log, "
+                            + "so the matches are only those found up to line 'totalLines'.",
             annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false))
     public SearchLogResponse searchBuildLog(
             @ToolParam(description = "Job full name of the Jenkins job (e.g., 'folder/job-name')") String jobFullName,
@@ -154,6 +192,11 @@ public class BuildLogsExtension implements McpServerExtension {
         if (useRegex == null) {
             useRegex = false;
         }
+        // Regex only: the cap is about Pattern.compile. Plain text goes to String.contains, so it is fine.
+        if (useRegex && pattern.length() > MAX_PATTERN_LENGTH) {
+            throw new IllegalArgumentException("Search pattern is too long: " + pattern.length()
+                    + " characters, the maximum is " + MAX_PATTERN_LENGTH);
+        }
         if (ignoreCase == null) {
             ignoreCase = false;
         }
@@ -177,8 +220,18 @@ public class BuildLogsExtension implements McpServerExtension {
                 .map(build -> {
                     try {
                         return searchLogLines(build, pattern, useRegexF, ignoreCaseF, maxMatchesF, contextLinesF);
+                    } catch (IllegalArgumentException e) {
+                        // Something the caller can fix. Let it through so they see why.
+                        throw e;
                     } catch (Exception e) {
-                        log.error("Error searching log for job {} build {}", jobFullName, buildNumber, e);
+                        // A cancelled call is not an error. Other InterruptedIOExceptions, like a socket
+                        // timeout, still are.
+                        if (e instanceof InterruptedIOException
+                                && Thread.currentThread().isInterrupted()) {
+                            log.debug("Log search cancelled for job {} build {}", jobFullName, buildNumber);
+                        } else {
+                            log.error("Error searching log for job {} build {}", jobFullName, buildNumber, e);
+                        }
                         return null;
                     }
                 })
@@ -198,13 +251,21 @@ public class BuildLogsExtension implements McpServerExtension {
 
         try (SearchingOutputStream sos = new SearchingOutputStream(
                 pattern, useRegex, ignoreCase, maxMatches, contextLines, true, run.getCharset())) {
+            sos.stopAfter(Duration.ofSeconds(Math.max(SEARCH_TIMEOUT_SECONDS, 0)));
             PlainTextConsoleOutputStream plain = new PlainTextConsoleOutputStream(sos);
             try {
-                drain(run.getLogText(), 0L, plain);
+                drain(run.getLogText(), 0L, sos.checkingTime(plain));
                 plain.forceEol();
                 sos.forceEol();
             } catch (StopReading ignored) {
-                // budget hit, every open match has its trailing context: nothing useful left to scan
+                // budget hit or out of time: either way we return what we have
+            }
+            if (sos.timedOut) {
+                log.info(
+                        "searchBuildLog on {} stopped after {}s at line {}",
+                        run.getFullDisplayName(),
+                        SEARCH_TIMEOUT_SECONDS,
+                        sos.lineNumber);
             }
             return new SearchLogResponse(
                     pattern,
@@ -213,7 +274,8 @@ public class BuildLogsExtension implements McpServerExtension {
                     sos.getMatches().size(),
                     sos.hasMoreMatches,
                     sos.lineNumber,
-                    sos.getMatches());
+                    sos.getMatches(),
+                    sos.timedOut);
         }
     }
 
@@ -258,7 +320,7 @@ public class BuildLogsExtension implements McpServerExtension {
         }
 
         // Tail read (negative skip, or skip == 0 with negative limit): we need the total to resolve
-        // the window, so we make one full pass. totalLines is exact in this branch.
+        // the window, so we read the whole log (see readTail). totalLines is exact in this branch.
         return readTail(run, charset, skip, limit, maxLimit);
     }
 
@@ -353,12 +415,16 @@ public class BuildLogsExtension implements McpServerExtension {
     }
 
     /**
-     * Tail read. One full pass that counts total lines and keeps only the trailing slice that could
-     * fall inside the requested window in a bounded ring buffer. Replaces the previous count-then-
-     * extract approach (two full passes) with a single pass.
+     * Tail read. One full pass counts the lines. If the window is within the last limit.max lines,
+     * that pass also keeps them in a ring buffer and nothing else is read. A window further back
+     * can't fit in the ring, so the pass only notes checkpoints and a second, short read starts
+     * from the nearest one.
      */
     private BuildLogResponse readTail(Run<?, ?> run, Charset charset, long skip, int limit, int maxLimit)
             throws IOException {
+        // Any skip that lands before line 1 reads the same, so cap it to keep the sums below from
+        // overflowing.
+        skip = Math.max(skip, Long.MIN_VALUE / 2);
         long theoretical;
         if (skip == 0) {
             theoretical = Math.abs((long) limit); // skip == 0 && limit < 0
@@ -367,17 +433,14 @@ public class BuildLogsExtension implements McpServerExtension {
         } else {
             theoretical = (-skip) + Math.abs((long) limit); // skip < 0 && limit < 0
         }
-        if (theoretical > maxLimit) {
-            log.warn(
-                    "Requested end-relative window of {} lines exceeds the max of {}; older lines are not retained",
-                    theoretical,
-                    maxLimit);
-        }
         int capacity = (int) Math.max(1, Math.min(theoretical, maxLimit));
 
         AnnotatedLargeText<?> logText = run.getLogText();
         long start = System.currentTimeMillis();
-        TailLineCollector collector = new TailLineCollector(charset, capacity);
+        // A window wider than the ring can't be served from it, so skip the ring and only note where
+        // every `capacity`-th line starts. A second read then begins close to the window.
+        boolean farBack = theoretical > capacity;
+        TailLineCollector collector = new TailLineCollector(charset, capacity, farBack, MAX_CHECKPOINTS);
         drain(logText, 0L, collector);
         collector.forceEol();
         long total = collector.totalLines;
@@ -393,6 +456,41 @@ public class BuildLogsExtension implements McpServerExtension {
             resolvedSkip = Math.max(0, total + skip - resolvedLimit);
         }
         long endExclusive = Math.min(resolvedSkip + resolvedLimit, total);
+
+        // Read the window again from the last checkpoint at or before its first line.
+        if (farBack && total > 0) {
+            int length = (int) (endExclusive - resolvedSkip);
+            BuildLogResponse window;
+            try {
+                window = readForward(
+                        run,
+                        charset,
+                        collector.checkpoints[(int) (resolvedSkip / collector.checkpointEvery)],
+                        resolvedSkip % collector.checkpointEvery,
+                        length,
+                        true,
+                        resolvedSkip);
+            } catch (EOFException e) {
+                // A gzipped log can't skip past 2 GiB, so read it from the top instead.
+                window = readForward(run, charset, 0L, resolvedSkip, length, true, resolvedSkip);
+            }
+            if (log.isDebugEnabled()) {
+                log.debug(
+                        "tail read skip {} limit {} total {} -> re-read {} lines, time: {} ms",
+                        skip,
+                        limit,
+                        total,
+                        window.lines().size(),
+                        System.currentTimeMillis() - start);
+            }
+            return new BuildLogResponse(
+                    window.lines(),
+                    window.hasMoreContent(),
+                    window.startLine(),
+                    window.endLine(),
+                    total,
+                    window.nextCursor());
+        }
 
         List<String> lines = new ArrayList<>();
         long lastEndOffset = -1;
@@ -432,11 +530,25 @@ public class BuildLogsExtension implements McpServerExtension {
      * stripping notes themselves via {@link PlainTextConsoleOutputStream}. The output is buffered
      * because {@code writeRawLogTo} likes to write in small chunks.
      */
-    private static void drain(AnnotatedLargeText<?> logText, long startByte, OutputStream out) throws IOException {
+    static void drain(AnnotatedLargeText<?> logText, long startByte, OutputStream out) throws IOException {
         long end = logText.length();
         long pos = startByte;
-        BufferedOutputStream buffered = new BufferedOutputStream(out, 8192);
+        // Stop on cancel. A finished log is copied in one writeRawLogTo call, so check every chunk.
+        OutputStream cancellable = new FilterOutputStream(out) {
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedIOException("Log read cancelled");
+                }
+                out.write(b, off, len);
+            }
+        };
+        BufferedOutputStream buffered = new BufferedOutputStream(cancellable, 8192);
         while (pos < end) {
+            // The filter misses a running log whose tail has no complete line yet: nothing is written.
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedIOException("Log read cancelled at byte " + pos);
+            }
             long newPos = logText.writeRawLogTo(pos, buffered);
             if (newPos <= pos) {
                 break;
@@ -454,6 +566,7 @@ public class BuildLogsExtension implements McpServerExtension {
         private final long contextLines;
         private final boolean earlyTerminate;
         private final Charset charset;
+        private final long maxReadsPerLine;
         private final SlidingWindow<String> slidingWindow;
         private final List<SearchMatch> openMatches = new ArrayList<>();
         private final List<SearchMatch> closedMatches = new ArrayList<>();
@@ -461,6 +574,9 @@ public class BuildLogsExtension implements McpServerExtension {
         private boolean terminated = false;
         private long lineNumber = 0;
         private Pattern compiledPattern;
+        private long startNanos;
+        private long timeoutNanos;
+        boolean timedOut;
 
         public SearchingOutputStream(
                 String pattern, boolean useRegex, boolean ignoreCase, int maxMatches, int contextLines)
@@ -477,6 +593,27 @@ public class BuildLogsExtension implements McpServerExtension {
                 boolean earlyTerminate,
                 Charset charset)
                 throws IOException {
+            this(
+                    pattern,
+                    useRegex,
+                    ignoreCase,
+                    maxMatches,
+                    contextLines,
+                    earlyTerminate,
+                    charset,
+                    MAX_MATCH_READS_PER_LINE);
+        }
+
+        SearchingOutputStream(
+                String pattern,
+                boolean useRegex,
+                boolean ignoreCase,
+                int maxMatches,
+                int contextLines,
+                boolean earlyTerminate,
+                Charset charset,
+                long maxReadsPerLine)
+                throws IOException {
             this.pattern = pattern;
             this.useRegex = useRegex;
             this.ignoreCase = ignoreCase;
@@ -484,6 +621,7 @@ public class BuildLogsExtension implements McpServerExtension {
             this.contextLines = contextLines;
             this.earlyTerminate = earlyTerminate;
             this.charset = charset;
+            this.maxReadsPerLine = maxReadsPerLine;
             this.slidingWindow = new SlidingWindow<>(contextLines);
 
             if (useRegex) {
@@ -493,11 +631,17 @@ public class BuildLogsExtension implements McpServerExtension {
         }
 
         @Override
-        protected void eol(byte[] b, int len) {
+        protected void eol(byte[] b, int len) throws IOException {
             // close() flushes a pending partial line through eol(); ignore it once we've already bailed.
             if (terminated) {
                 return;
             }
+            // Neither the regex nor the log read notices an interrupt on its own, so check here.
+            if (Thread.currentThread().isInterrupted()) {
+                terminated = true;
+                throw new InterruptedIOException("Log search cancelled after " + lineNumber + " lines");
+            }
+            checkTime();
             lineNumber++;
             String line = new String(b, 0, len, charset).trim();
 
@@ -531,7 +675,25 @@ public class BuildLogsExtension implements McpServerExtension {
 
         private boolean matchLine(String line) {
             if (useRegex) {
-                return compiledPattern.matcher(line).find();
+                // Cap the reads, so a costly pattern stops instead of running on.
+                try {
+                    return compiledPattern
+                            .matcher(new BoundedCharSequence(line, maxReadsPerLine))
+                            .find();
+                } catch (BoundedCharSequence.BudgetExceededException e) {
+                    // Length, not the pattern itself: it is caller input and this goes to the
+                    // shared system log. The caller gets the pattern back in the error anyway.
+                    log.warn(
+                            "Gave up searching the log: a {}-character pattern read more than {} characters of line {}",
+                            pattern.length(),
+                            maxReadsPerLine,
+                            lineNumber);
+                    // No cause on purpose: the caller is shown the root cause message, and chaining
+                    // would replace this text with a vaguer one.
+                    throw new IllegalArgumentException("Search pattern is too expensive: on line " + lineNumber
+                            + " it read more than " + maxReadsPerLine + " characters without finishing."
+                            + " Try a simpler pattern, or search for plain text with useRegex=false.");
+                }
             } else {
                 return ignoreCase ? line.toLowerCase().contains(pattern.toLowerCase()) : line.contains(pattern);
             }
@@ -557,6 +719,32 @@ public class BuildLogsExtension implements McpServerExtension {
                     iterator.remove();
                 }
             }
+        }
+
+        /** Stops the scan once it has run this long, keeping the matches found so far. Zero means no limit. */
+        void stopAfter(Duration timeout) {
+            startNanos = System.nanoTime();
+            timeoutNanos = timeout.toNanos();
+        }
+
+        /** Stops the scan when out of time. Also called per raw chunk, so a log with no newline can't run on. */
+        void checkTime() {
+            if (timeoutNanos > 0 && System.nanoTime() - startNanos >= timeoutNanos) {
+                terminated = true;
+                timedOut = true;
+                throw StopReading.INSTANCE;
+            }
+        }
+
+        /** Wraps the raw log stream so the time limit is checked before any line buffering. */
+        OutputStream checkingTime(OutputStream out) {
+            return new FilterOutputStream(out) {
+                @Override
+                public void write(byte[] b, int off, int len) throws IOException {
+                    checkTime();
+                    out.write(b, off, len);
+                }
+            };
         }
 
         public List<SearchMatch> getMatches() {
@@ -671,19 +859,47 @@ public class BuildLogsExtension implements McpServerExtension {
         }
     }
 
-    /** Counts all lines and keeps the last {@code capacity} of them (raw) in a ring buffer. */
-    private static final class TailLineCollector extends PlainTextLineCollector {
-        private final SlidingWindow<TailLine> window;
-        private long totalLines;
+    /** How many line offsets a far-back read keeps at most. */
+    private static final int MAX_CHECKPOINTS = 1024;
 
-        TailLineCollector(Charset charset, int capacity) {
+    /**
+     * Counts all lines and keeps the last {@code capacity} of them (raw) in a ring buffer. With
+     * {@code farBack} it keeps no lines and records the byte offset where every
+     * {@code checkpointEvery}-th line starts instead, starting with every {@code capacity}-th line.
+     */
+    static final class TailLineCollector extends PlainTextLineCollector {
+        private final SlidingWindow<TailLine> window;
+        private final boolean farBack;
+        final long[] checkpoints;
+        int checkpointCount;
+        long checkpointEvery;
+        long totalLines;
+
+        TailLineCollector(Charset charset, int capacity, boolean farBack, int maxCheckpoints) {
             super(charset);
-            this.window = new SlidingWindow<>(Math.max(1, capacity));
+            this.window = new SlidingWindow<>(farBack ? 0 : Math.max(1, capacity));
+            this.farBack = farBack;
+            this.checkpoints = new long[farBack ? Math.max(2, maxCheckpoints) : 0];
+            this.checkpointEvery = Math.max(1, capacity);
         }
 
         @Override
         protected void onLine(long index, byte[] in, int sz, long lineStart, long lineEnd) {
-            window.add(new TailLine(index, Arrays.copyOf(in, sz), lineEnd));
+            if (!farBack) {
+                window.add(new TailLine(index, Arrays.copyOf(in, sz), lineEnd));
+            } else if (index % checkpointEvery == 0) {
+                if (checkpointCount == checkpoints.length) {
+                    // Full: keep every other one, twice as far apart, so memory stays fixed.
+                    checkpointCount = (checkpointCount + 1) / 2;
+                    for (int i = 0; i < checkpointCount; i++) {
+                        checkpoints[i] = checkpoints[2 * i];
+                    }
+                    checkpointEvery *= 2;
+                }
+                if (index % checkpointEvery == 0) {
+                    checkpoints[checkpointCount++] = lineStart;
+                }
+            }
             totalLines = index + 1;
         }
     }
@@ -705,7 +921,8 @@ public class BuildLogsExtension implements McpServerExtension {
             int matchCount,
             boolean hasMoreMatches,
             long totalLines,
-            List<SearchMatch> matches) {}
+            List<SearchMatch> matches,
+            boolean timedOut) {}
 
     @Getter
     @RequiredArgsConstructor
