@@ -3,8 +3,10 @@ package io.jenkins.plugins.mcp.server.extensions;
 import static io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.SearchingOutputStream;
 import static org.assertj.core.api.Assertions.*;
 
+import hudson.console.PlainTextConsoleOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
@@ -28,6 +30,19 @@ class SearchingOutputStreamTest {
                 .containsExactly("test 1");
         // Closing after a timeout must not scan or throw again.
         sos.close();
+    }
+
+    @Test
+    void stopsWhenOutOfTimeEvenWithoutANewline() throws Exception {
+        SearchingOutputStream sos = new SearchingOutputStream("test", false, false, 10, 0);
+        sos.stopAfter(Duration.ofSeconds(1));
+        OutputStream raw = sos.checkingTime(new PlainTextConsoleOutputStream(sos));
+        byte[] chunk = "test, no newline ".repeat(100).getBytes(StandardCharsets.UTF_8);
+        raw.write(chunk);
+
+        Thread.sleep(1100);
+        assertThatThrownBy(() -> raw.write(chunk)).isInstanceOf(RuntimeException.class);
+        assertThat(sos.timedOut).isTrue();
     }
 
     @Test

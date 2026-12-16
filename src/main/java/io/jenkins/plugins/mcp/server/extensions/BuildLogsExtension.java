@@ -254,7 +254,7 @@ public class BuildLogsExtension implements McpServerExtension {
             sos.stopAfter(Duration.ofSeconds(Math.max(SEARCH_TIMEOUT_SECONDS, 0)));
             PlainTextConsoleOutputStream plain = new PlainTextConsoleOutputStream(sos);
             try {
-                drain(run.getLogText(), 0L, plain);
+                drain(run.getLogText(), 0L, sos.checkingTime(plain));
                 plain.forceEol();
                 sos.forceEol();
             } catch (StopReading ignored) {
@@ -641,11 +641,7 @@ public class BuildLogsExtension implements McpServerExtension {
                 terminated = true;
                 throw new InterruptedIOException("Log search cancelled after " + lineNumber + " lines");
             }
-            if (timeoutNanos > 0 && System.nanoTime() - startNanos >= timeoutNanos) {
-                terminated = true;
-                timedOut = true;
-                throw StopReading.INSTANCE;
-            }
+            checkTime();
             lineNumber++;
             String line = new String(b, 0, len, charset).trim();
 
@@ -729,6 +725,26 @@ public class BuildLogsExtension implements McpServerExtension {
         void stopAfter(Duration timeout) {
             startNanos = System.nanoTime();
             timeoutNanos = timeout.toNanos();
+        }
+
+        /** Stops the scan when out of time. Also called per raw chunk, so a log with no newline can't run on. */
+        void checkTime() {
+            if (timeoutNanos > 0 && System.nanoTime() - startNanos >= timeoutNanos) {
+                terminated = true;
+                timedOut = true;
+                throw StopReading.INSTANCE;
+            }
+        }
+
+        /** Wraps the raw log stream so the time limit is checked before any line buffering. */
+        OutputStream checkingTime(OutputStream out) {
+            return new FilterOutputStream(out) {
+                @Override
+                public void write(byte[] b, int off, int len) throws IOException {
+                    checkTime();
+                    out.write(b, off, len);
+                }
+            };
         }
 
         public List<SearchMatch> getMatches() {
