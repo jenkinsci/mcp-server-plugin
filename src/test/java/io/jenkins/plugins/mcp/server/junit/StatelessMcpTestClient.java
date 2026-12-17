@@ -141,6 +141,35 @@ public class StatelessMcpTestClient implements Closeable {
         return this.callTool(new McpSchema.CallToolRequest(toolName, arguments));
     }
 
+    /**
+     * Reads a resource on the stateless MCP server.
+     *
+     * @throws IllegalStateException with the JSON-RPC error message if the server returns an error
+     */
+    public McpSchema.ReadResourceResult readResource(String uri) {
+        return resultOf(
+                sendRequest(McpSchema.METHOD_RESOURCES_READ, new McpSchema.ReadResourceRequest(uri)),
+                McpSchema.ReadResourceResult.class);
+    }
+
+    /**
+     * Gets a prompt on the stateless MCP server.
+     *
+     * @throws IllegalStateException with the JSON-RPC error message if the server returns an error
+     */
+    public McpSchema.GetPromptResult getPrompt(String name, Map<String, Object> arguments) {
+        return resultOf(
+                sendRequest(McpSchema.METHOD_PROMPT_GET, new McpSchema.GetPromptRequest(name, arguments)),
+                McpSchema.GetPromptResult.class);
+    }
+
+    private <T> T resultOf(McpSchema.JSONRPCResponse response, Class<T> type) {
+        if (response.error() != null) {
+            throw new IllegalStateException(response.error().message());
+        }
+        return jsonMapper.convertValue(response.result(), type);
+    }
+
     private McpSchema.JSONRPCResponse sendRequest(String method, Object params) {
         try {
             var jsonRpcRequest = new McpSchema.JSONRPCRequest(

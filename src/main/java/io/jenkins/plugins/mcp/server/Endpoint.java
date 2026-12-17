@@ -33,6 +33,8 @@ import hudson.ExtensionComponent;
 import hudson.PluginWrapper;
 import hudson.init.Terminator;
 import hudson.model.UnprotectedRootAction;
+import hudson.security.ACL;
+import hudson.security.ACLContext;
 import hudson.security.Permission;
 import hudson.security.csrf.CrumbExclusion;
 import io.jenkins.plugins.mcp.server.annotation.Tool;
@@ -84,6 +86,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import jenkins.model.Jenkins;
 import jenkins.util.SystemProperties;
@@ -93,6 +96,7 @@ import org.kohsuke.accmod.Restricted;
 import org.kohsuke.accmod.restrictions.NoExternalUse;
 import org.kohsuke.stapler.StaplerRequest2;
 import org.kohsuke.stapler.StaplerResponse2;
+import org.springframework.security.core.Authentication;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
@@ -825,7 +829,8 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                     prompt.prompt().name(),
                     new McpStatelessServerFeatures.SyncPromptSpecification(
                             prompt.prompt(),
-                            (context, request) -> prompt.promptHandler().apply(null, request)));
+                            (context, request) -> callAsCaller(
+                                    context, () -> prompt.promptHandler().apply(null, request))));
         }
         return result;
     }
@@ -838,9 +843,26 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                     resource.resource().uri(),
                     new McpStatelessServerFeatures.SyncResourceSpecification(
                             resource.resource(),
-                            (context, request) -> resource.readHandler().apply(null, request)));
+                            (context, request) -> callAsCaller(
+                                    context, () -> resource.readHandler().apply(null, request))));
         }
         return result;
+    }
+
+    /**
+     * Runs a stateless prompt or resource handler as the caller captured on the transport context. These
+     * handlers get a null exchange, and on the stateless transport they do not run on the request thread,
+     * so without this {@code Jenkins.getAuthentication2()} is anonymous inside them. Unlike tools, no
+     * permission is required here; that stays the handler's decision.
+     */
+    static <T> T callAsCaller(McpTransportContext context, Supplier<T> action) {
+        Authentication caller = ToolPermissions.authenticationOf(context);
+        if (caller == null) {
+            return action.get();
+        }
+        try (ACLContext ignored = ACL.as2(caller)) {
+            return action.get();
+        }
     }
 
     /**
