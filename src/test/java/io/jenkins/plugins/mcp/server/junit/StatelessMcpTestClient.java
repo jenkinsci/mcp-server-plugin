@@ -144,7 +144,7 @@ public class StatelessMcpTestClient implements Closeable {
     /**
      * Reads a resource on the stateless MCP server.
      *
-     * @throws IllegalStateException with the JSON-RPC error message if the server returns an error
+     * @throws IllegalStateException with the JSON-RPC error code and message if the server returns an error
      */
     public McpSchema.ReadResourceResult readResource(String uri) {
         return resultOf(
@@ -155,7 +155,7 @@ public class StatelessMcpTestClient implements Closeable {
     /**
      * Gets a prompt on the stateless MCP server.
      *
-     * @throws IllegalStateException with the JSON-RPC error message if the server returns an error
+     * @throws IllegalStateException with the JSON-RPC error code and message if the server returns an error
      */
     public McpSchema.GetPromptResult getPrompt(String name, Map<String, Object> arguments) {
         return resultOf(
@@ -165,7 +165,8 @@ public class StatelessMcpTestClient implements Closeable {
 
     private <T> T resultOf(McpSchema.JSONRPCResponse response, Class<T> type) {
         if (response.error() != null) {
-            throw new IllegalStateException(response.error().message());
+            throw new IllegalStateException(
+                    response.error().code() + ": " + response.error().message());
         }
         return jsonMapper.convertValue(response.result(), type);
     }
