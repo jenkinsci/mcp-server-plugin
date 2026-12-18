@@ -33,6 +33,8 @@ import hudson.ExtensionComponent;
 import hudson.PluginWrapper;
 import hudson.init.Terminator;
 import hudson.model.UnprotectedRootAction;
+import hudson.security.ACL;
+import hudson.security.ACLContext;
 import hudson.security.Permission;
 import hudson.security.csrf.CrumbExclusion;
 import io.jenkins.plugins.mcp.server.annotation.Tool;
@@ -55,6 +57,7 @@ import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransp
 import io.modelcontextprotocol.server.transport.HttpServletStreamableServerTransportProvider;
 import io.modelcontextprotocol.server.transport.ServerHttpHeaderValidator;
 import io.modelcontextprotocol.spec.HttpHeaders;
+import io.modelcontextprotocol.spec.McpError;
 import io.modelcontextprotocol.spec.McpSchema;
 import io.modelcontextprotocol.spec.ProtocolVersions;
 import jakarta.servlet.AsyncEvent;
@@ -84,15 +87,19 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import jenkins.model.Jenkins;
 import jenkins.util.SystemProperties;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.kohsuke.accmod.Restricted;
 import org.kohsuke.accmod.restrictions.NoExternalUse;
 import org.kohsuke.stapler.StaplerRequest2;
 import org.kohsuke.stapler.StaplerResponse2;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
@@ -431,8 +438,8 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 initSessionBased(
                         serverCapabilities,
                         resolvedTools,
-                        prompts,
-                        resources,
+                        secureSyncPrompts(prompts),
+                        secureSyncResources(resources),
                         rootUrl,
                         serverName,
                         pluginVersion,
@@ -825,7 +832,8 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                     prompt.prompt().name(),
                     new McpStatelessServerFeatures.SyncPromptSpecification(
                             prompt.prompt(),
-                            (context, request) -> prompt.promptHandler().apply(null, request)));
+                            (context, request) -> callAsCaller(
+                                    context, () -> prompt.promptHandler().apply(null, request))));
         }
         return result;
     }
@@ -838,9 +846,63 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                     resource.resource().uri(),
                     new McpStatelessServerFeatures.SyncResourceSpecification(
                             resource.resource(),
-                            (context, request) -> resource.readHandler().apply(null, request)));
+                            (context, request) -> callAsCaller(
+                                    context, () -> resource.readHandler().apply(null, request))));
         }
         return result;
+    }
+
+    /**
+     * Session-based transports (SSE and legacy {@code /mcp}) hand prompt handlers an exchange whose
+     * transport context carries the caller, but SSE runs them on another thread. Restore the caller
+     * there too; see {@link #callAsCaller}.
+     */
+    static List<McpServerFeatures.SyncPromptSpecification> secureSyncPrompts(
+            List<McpServerFeatures.SyncPromptSpecification> prompts) {
+        return prompts.stream()
+                .map(prompt -> new McpServerFeatures.SyncPromptSpecification(
+                        prompt.prompt(),
+                        (exchange, request) -> callAsCaller(
+                                exchange == null ? null : exchange.transportContext(),
+                                () -> prompt.promptHandler().apply(exchange, request))))
+                .toList();
+    }
+
+    /** Resource counterpart of {@link #secureSyncPrompts}. */
+    static List<McpServerFeatures.SyncResourceSpecification> secureSyncResources(
+            List<McpServerFeatures.SyncResourceSpecification> resources) {
+        return resources.stream()
+                .map(resource -> new McpServerFeatures.SyncResourceSpecification(
+                        resource.resource(),
+                        (exchange, request) -> callAsCaller(
+                                exchange == null ? null : exchange.transportContext(),
+                                () -> resource.readHandler().apply(exchange, request))))
+                .toList();
+    }
+
+    /**
+     * Runs a prompt or resource handler as the caller captured on the transport context and requires
+     * {@link Jenkins#READ}, as tools do. Handlers can run off the request thread, so without this
+     * {@code Jenkins.getAuthentication2()} is anonymous inside them. Any further permission stays the
+     * handler's decision. An {@link AccessDeniedException}, from the check or from the handler, becomes
+     * an {@link McpError} carrying its message instead of a generic internal error.
+     */
+    static <T> T callAsCaller(McpTransportContext context, Supplier<T> action) {
+        Authentication caller = ToolPermissions.authenticationOf(context);
+        try (ACLContext ignored = caller == null ? null : ACL.as2(caller)) {
+            Jenkins.get().checkPermission(Jenkins.READ);
+            return action.get();
+        } catch (RuntimeException e) {
+            if (!(e instanceof AccessDeniedException)
+                    && !(ExceptionUtils.getRootCause(e) instanceof AccessDeniedException)) {
+                throw e;
+            }
+            String message = ExceptionUtils.getRootCauseMessage(e);
+            log.debug("Prompt or resource access denied: {}", message);
+            throw McpError.builder(McpSchema.ErrorCodes.INVALID_REQUEST)
+                    .message(message.isEmpty() ? "Access denied" : message)
+                    .build();
+        }
     }
 
     /**
