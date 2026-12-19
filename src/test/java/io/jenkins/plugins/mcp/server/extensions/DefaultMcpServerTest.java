@@ -224,6 +224,32 @@ class DefaultMcpServerTest {
     }
 
     @McpClientTest
+    void triggerBuildRejectsInvalidChoice(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
+            throws Exception {
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "deploy-job");
+        project.addProperty(new ParametersDefinitionProperty(
+                new ChoiceParameterDefinition("TARGET", new String[] {"production", "staging"}, "Where to deploy")));
+        project.setDefinition(new CpsFlowDefinition("echo env.TARGET", true));
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            var response = client.callTool(new McpSchema.CallToolRequest(
+                    "triggerBuild",
+                    Map.of("jobFullName", project.getFullName(), "parameters", Map.of("TARGET", "stagin"))));
+
+            jenkins.waitUntilNoActivityUpTo(MIN_1);
+            assertThat(project.getLastBuild()).isNull();
+            assertThat(response.isError()).isTrue();
+            assertThat(response.content())
+                    .first()
+                    .isInstanceOfSatisfying(
+                            McpSchema.TextContent.class,
+                            textContent -> assertThat(textContent.text())
+                                    .contains("Invalid choice 'stagin' for parameter 'TARGET'")
+                                    .contains("[production, staging]"));
+        }
+    }
+
+    @McpClientTest
     void testMcpToolCallTriggerBuildWithParameters(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
             throws Exception {
         WorkflowJob project = jenkins.createProject(WorkflowJob.class, "demo-job");
