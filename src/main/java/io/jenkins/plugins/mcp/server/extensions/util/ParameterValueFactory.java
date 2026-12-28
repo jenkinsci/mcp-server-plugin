@@ -59,8 +59,12 @@ public final class ParameterValueFactory {
      * @param param the parameter definition
      * @param inputValue the input value from the user
      * @return the created parameter value, or null if creation fails
+     * @throws IllegalArgumentException if the input value is not one of the choices of a choice parameter
      */
     public static ParameterValue createParameterValue(ParameterDefinition param, Object inputValue) {
+        if (param instanceof ChoiceParameterDefinition choiceParam && inputValue != null) {
+            requireValidChoice(choiceParam, String.valueOf(inputValue));
+        }
         try {
             if (isParameterDefinitionOf(param, GIT_PARAMETER_DEFINITION)) {
                 return createGitParameterValue(param, inputValue);
@@ -119,20 +123,16 @@ public final class ParameterValueFactory {
 
     private static ParameterValue createChoiceParameterValue(ChoiceParameterDefinition param, Object inputValue) {
         if (inputValue != null) {
-            String value = String.valueOf(inputValue);
-            // Validate that the choice is valid
-            if (param.getChoices().contains(value)) {
-                return param.createValue(value);
-            } else {
-                log.warn(
-                        "Invalid choice '{}' for parameter '{}'. Valid choices: {}",
-                        value,
-                        param.getName(),
-                        param.getChoices());
-                return param.getDefaultParameterValue();
-            }
+            return param.createValue(String.valueOf(inputValue));
         }
         return param.getDefaultParameterValue();
+    }
+
+    private static void requireValidChoice(ChoiceParameterDefinition param, String value) {
+        if (!param.getChoices().contains(value)) {
+            throw new IllegalArgumentException("Invalid choice '" + value + "' for parameter '" + param.getName()
+                    + "'. Valid choices: " + param.getChoices());
+        }
     }
 
     private static ParameterValue createTextParameterValue(TextParameterDefinition param, Object inputValue) {
