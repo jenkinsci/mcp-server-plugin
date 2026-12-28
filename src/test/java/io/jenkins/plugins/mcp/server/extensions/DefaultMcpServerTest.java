@@ -89,9 +89,9 @@ class DefaultMcpServerTest {
                 assertThat(textContent.type()).isEqualTo("text");
                 DocumentContext documentContext =
                         JsonPath.using(Configuration.defaultConfiguration()).parse(textContent.text());
-                var contentMap = documentContext.read("$.result", Map.class);
-                assertThat(contentMap).extractingByKey("result").isEqualTo("SUCCESS");
-                assertThat(contentMap).extractingByKey("number").isEqualTo(build.getNumber());
+                var buildMap = documentContext.read("$.result.build", Map.class);
+                assertThat(buildMap).extractingByKey("result").isEqualTo("SUCCESS");
+                assertThat(buildMap).extractingByKey("number").isEqualTo(build.getNumber());
             });
         }
     }

@@ -67,8 +67,8 @@ class TreePruneMcpServerTest {
                 assertThat(textContent.type()).isEqualTo("text");
                 DocumentContext documentContext =
                         JsonPath.using(Configuration.defaultConfiguration()).parse(textContent.text());
-                var contentMap = documentContext.read("$.result", Map.class);
-                assertThat(contentMap).hasSize(2).extractingByKey("number").isEqualTo(build.getNumber());
+                var buildMap = documentContext.read("$.result.build", Map.class);
+                assertThat(buildMap).hasSize(2).extractingByKey("number").isEqualTo(build.getNumber());
             });
         }
         try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
@@ -83,8 +83,8 @@ class TreePruneMcpServerTest {
                 assertThat(textContent.type()).isEqualTo("text");
                 DocumentContext documentContext =
                         JsonPath.using(Configuration.defaultConfiguration()).parse(textContent.text());
-                var contentMap = documentContext.read("$.result", Map.class);
-                assertThat(contentMap).hasSize(3).extractingByKey("number").isEqualTo(build.getNumber());
+                var buildMap = documentContext.read("$.result.build", Map.class);
+                assertThat(buildMap).hasSize(3).extractingByKey("number").isEqualTo(build.getNumber());
             });
         }
     }

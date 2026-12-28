@@ -163,17 +163,46 @@ public class DefaultMcpServer implements McpServerExtension {
     }
 
     @Tool(
-            description = "Get a specific build or the last build of a Jenkins job",
+            description = "Get a specific build or the last build of a Jenkins job. The build's archived artifacts "
+                    + "are included when includeArtifacts is true: one entry per artifact with its file name, "
+                    + "archive-relative path, size in bytes and download URL (the canonical Jenkins artifact URL, "
+                    + "which may redirect to object storage depending on the configured artifact manager). Artifacts "
+                    + "without a downloadable URL are omitted; the list is empty when the build has no archived "
+                    + "artifacts.",
             defaultTree = "number,url,result,building,timestamp,duration,displayName,description",
+            treePruneSupported = true,
             annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false))
-    public Run getBuild(
+    public BuildDetails getBuild(
             @ToolParam(description = "Job full name of the Jenkins job (e.g., 'folder/job-name')") String jobFullName,
             @Nullable
                     @ToolParam(
                             description = "Build number (optional, if not provided, returns the last build)",
                             required = false)
-                    Integer buildNumber) {
-        return getBuildByNumberOrLast(jobFullName, buildNumber).orElse(null);
+                    Integer buildNumber,
+            @Nullable
+                    @ToolParam(
+                            description = "If true, also include the build's archived artifacts ('artifacts'); off by "
+                                    + "default.",
+                            required = false)
+                    Boolean includeArtifacts) {
+        Run<?, ?> run = getBuildByNumberOrLast(jobFullName, buildNumber).orElse(null);
+        if (run == null) {
+            return null;
+        }
+        List<ArtifactExtension.ArtifactInfo> artifacts =
+                Boolean.TRUE.equals(includeArtifacts) ? ArtifactExtension.toArtifactInfos(run) : List.of();
+        return new BuildDetails(run, artifacts);
+    }
+
+    /**
+     * A build as seen by {@link #getBuild(String, Integer, Boolean)}: the exported build plus, when requested, its
+     * archived artifacts.
+     */
+    @Data
+    @AllArgsConstructor
+    public static class BuildDetails {
+        private final Run<?, ?> build;
+        private final List<ArtifactExtension.ArtifactInfo> artifacts;
     }
 
     @Tool(

@@ -69,11 +69,13 @@ class DefaultTreeMcpServerTest {
                 DocumentContext documentContext =
                         JsonPath.using(Configuration.defaultConfiguration()).parse(textContent.text());
                 var contentMap = documentContext.read("$.result", Map.class);
+                assertThat(contentMap).containsKeys("build", "artifacts");
+                var buildMap = documentContext.read("$.result.build", Map.class);
                 // Compact default projection: the requested fields are present...
-                assertThat(contentMap).extractingByKey("number").isEqualTo(build.getNumber());
-                assertThat(contentMap).containsKeys("url", "result", "building", "timestamp", "duration");
+                assertThat(buildMap).extractingByKey("number").isEqualTo(build.getNumber());
+                assertThat(buildMap).containsKeys("url", "result", "building", "timestamp", "duration");
                 // ...and the heavy ones (actions, changeSets, artifacts, ...) are not.
-                assertThat(contentMap).doesNotContainKeys("actions", "changeSets", "artifacts", "culprits");
+                assertThat(buildMap).doesNotContainKeys("actions", "changeSets", "artifacts", "culprits");
             });
         }
     }
@@ -94,9 +96,9 @@ class DefaultTreeMcpServerTest {
             assertThat(response.content()).first().isInstanceOfSatisfying(McpSchema.TextContent.class, textContent -> {
                 DocumentContext documentContext =
                         JsonPath.using(Configuration.defaultConfiguration()).parse(textContent.text());
-                var contentMap = documentContext.read("$.result", Map.class);
+                var buildMap = documentContext.read("$.result.build", Map.class);
                 // Explicit tree wins over the default: only _class + number.
-                assertThat(contentMap).hasSize(2).extractingByKey("number").isEqualTo(build.getNumber());
+                assertThat(buildMap).hasSize(2).extractingByKey("number").isEqualTo(build.getNumber());
             });
         }
     }
@@ -117,9 +119,9 @@ class DefaultTreeMcpServerTest {
             assertThat(response.content()).first().isInstanceOfSatisfying(McpSchema.TextContent.class, textContent -> {
                 DocumentContext documentContext =
                         JsonPath.using(Configuration.defaultConfiguration()).parse(textContent.text());
-                var contentMap = documentContext.read("$.result", Map.class);
+                var buildMap = documentContext.read("$.result.build", Map.class);
                 // "*" bypasses the compact default: the full exported model is back.
-                assertThat(contentMap).containsKeys("number", "result", "actions", "changeSets");
+                assertThat(buildMap).containsKeys("number", "result", "actions", "changeSets");
             });
         }
     }
