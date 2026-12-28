@@ -452,6 +452,55 @@ The plugin provides the following built-in tools for interacting with Jenkins:
 - `createPipeline`: Create a new sandboxed Jenkins pipeline job (requires the Pipeline: Job and Pipeline: Groovy plugins). Required parameters: `jobName` (name or full path of the pipeline) and `pipelineScript` (Jenkins pipeline script). Parent folders must already exist. If a job with the provided name already exists, an error is returned.
 - `getJob`: Get a Jenkins job by its full path.
 - `getJobs`: Get a paginated list of Jenkins jobs, sorted by name.
+- `getJobMetadata`: Read a job's configured display name, description and an
+  opaque metadata revision. Requires Item/Read. A null display name means
+  Jenkins uses the job name. Does not expose job XML or credentials; descriptions
+  can contain sensitive information and must be handled accordingly.
+- `updateJobMetadata`: Preview or edit only the job display name and description.
+  Requires Item/Configure even for a preview. Supply `expectedRevision` from
+  `getJobMetadata`; stale metadata is rejected. `dryRun` defaults to `true`.
+  A preview returns a `confirmationToken` bound to this controller, caller,
+  job revision and proposed values. Obtain approval for that exact preview,
+  then supply its token with `dryRun=false`; writes without a matching token
+  are rejected. This acknowledgement cannot prove a human granted approval;
+  the MCP client/agent must enforce that approval boundary.
+  Omitted fields remain unchanged; an empty display name
+  clears the override, and an empty description clears its content. The result
+  includes `applied`, `before`, `after`, `confirmationToken` and `changeId`.
+  Preview does not persist changes. Every actual write requires an atomic,
+  durable before/after rollback record first; backup failure blocks mutation.
+  No-op requests do not create a record and return `applied=false`.
+  The revision covers only these metadata fields and the full job name, not the
+  complete configuration, and is a consistency check, not an approval token.
+  This tool does not rename job paths, modify pipeline scripts, move or delete
+  jobs, or guarantee that external Job DSL/JCasC configuration will retain edits.
+- `getJobMetadataChanges`: Read the latest 20 rollback records for a job, newest
+  first. Requires Item/Configure. Use it to recover a `changeId` after a lost
+  response. Records describe attempted writes, not proof of success; compare
+  their before/after values with `getJobMetadata` before retrying or reverting.
+- `revertJobMetadata`: Preview a revert using `jobFullName` and `changeId`, approve
+  the exact preview, then repeat with `dryRun=false` and its `confirmationToken`.
+  Requires Item/Configure, including previews. Reverts restore exact prior
+  display names and descriptions (including null values), but refuse when current
+  metadata differs from the saved after state. The revert itself must save a new
+  rollback record, so it can also be undone using its returned `changeId`.
+
+Metadata rollback records are stored under each job's `mcp-job-metadata`
+directory and survive plugin/controller restarts. Protect and back them up with
+Jenkins home: descriptions may contain sensitive data. Records are not
+automatically deleted; administrators own retention and disk capacity. Retain
+returned change IDs to address older records beyond the latest 20. Removing a
+record removes its revert capability. Moving, renaming, copying or recreating a
+job is outside this contract; records with a different full job name are rejected.
+These safeguards apply to the metadata tools only, not other tools or direct
+Jenkins API writes. External configuration writers do not necessarily share the
+metadata tools' lock; revision checks are not a transaction across all Jenkins
+writers. Schedule edits to avoid competing writers. On a save failure the tool
+attempts to restore prior values and reports the rollback record ID; inspect the
+actual state before retrying. If restoration also fails or metadata no longer
+matches the recorded after state, operator recovery is required rather than
+forcing a revert over newer edits.
+
 - `triggerBuild`: Trigger a build of a job.
   This tool supports parameterized builds. You can provide parameters as a JSON object where each key is the parameter name. For example:
 

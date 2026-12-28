@@ -65,6 +65,10 @@ public class EndPointTest {
                             "getJobs",
                             "getBuild",
                             "getJob",
+                            "getJobMetadata",
+                            "getJobMetadataChanges",
+                            "updateJobMetadata",
+                            "revertJobMetadata",
                             "getJobScm",
                             "getBuildScm",
                             "findJobsWithScmUrl",
@@ -105,6 +109,8 @@ public class EndPointTest {
             for (String name : new String[] {
                 "getBuild",
                 "getJob",
+                "getJobMetadata",
+                "getJobMetadataChanges",
                 "getJobs",
                 "whoAmI",
                 "getStatus",
@@ -122,7 +128,14 @@ public class EndPointTest {
                 assertReadOnly.accept(name);
             }
 
-            for (String name : new String[] {"triggerBuild", "rebuildBuild", "replayBuild", "createPipeline"}) {
+            for (String name : new String[] {
+                "triggerBuild",
+                "rebuildBuild",
+                "replayBuild",
+                "createPipeline",
+                "updateJobMetadata",
+                "revertJobMetadata"
+            }) {
                 assertDestructiveMutation.accept(name);
             }
 
