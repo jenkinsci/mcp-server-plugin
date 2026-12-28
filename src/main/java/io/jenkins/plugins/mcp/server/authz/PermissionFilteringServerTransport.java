@@ -28,6 +28,7 @@ package io.jenkins.plugins.mcp.server.authz;
 
 import hudson.security.Permission;
 import io.jenkins.plugins.mcp.server.Endpoint;
+import io.jenkins.plugins.mcp.server.tool.ToolAccessPolicy;
 import io.jenkins.plugins.mcp.server.tool.ToolListFilter;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.TypeRef;
@@ -47,12 +48,18 @@ import reactor.util.context.ContextView;
 public class PermissionFilteringServerTransport implements McpServerTransport {
 
     private final McpServerTransport delegate;
-    private final Map<String, List<Permission>> toolPermissions;
+    private final ToolAccessPolicy policy;
 
+    /** @deprecated Use {@link #PermissionFilteringServerTransport(McpServerTransport, ToolAccessPolicy)}; this one ignores read-only mode. */
+    @Deprecated
     public PermissionFilteringServerTransport(
             McpServerTransport delegate, Map<String, List<Permission>> toolPermissions) {
+        this(delegate, ToolAccessPolicy.permissionsOnly(toolPermissions));
+    }
+
+    public PermissionFilteringServerTransport(McpServerTransport delegate, ToolAccessPolicy policy) {
         this.delegate = delegate;
-        this.toolPermissions = toolPermissions;
+        this.policy = policy;
     }
 
     @Override
@@ -61,7 +68,7 @@ public class PermissionFilteringServerTransport implements McpServerTransport {
                 && response.result() instanceof McpSchema.ListToolsResult) {
             return Mono.deferContextual(contextView -> {
                 Authentication auth = authenticationOf(contextView);
-                return delegate.sendMessage(ToolListFilter.filter(response, auth, toolPermissions));
+                return delegate.sendMessage(ToolListFilter.filter(response, auth, policy));
             });
         }
         return delegate.sendMessage(message);

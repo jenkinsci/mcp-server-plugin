@@ -27,6 +27,7 @@
 package io.jenkins.plugins.mcp.server.authz;
 
 import hudson.security.Permission;
+import io.jenkins.plugins.mcp.server.tool.ToolAccessPolicy;
 import io.jenkins.plugins.mcp.server.tool.ToolListFilter;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpServletResponseWrapper;
@@ -46,25 +47,32 @@ import tools.jackson.databind.json.JsonMapper;
 public class ToolListFilteringHttpServletResponse extends HttpServletResponseWrapper {
 
     private final Authentication auth;
-    private final Map<String, List<Permission>> toolPermissions;
+    private final ToolAccessPolicy policy;
     private final JsonMapper mapper;
     private PrintWriter writer;
 
+    /** @deprecated Use the constructor that takes a {@link ToolAccessPolicy}; this one ignores read-only mode. */
+    @Deprecated
     public ToolListFilteringHttpServletResponse(
             HttpServletResponse response,
             Authentication auth,
             Map<String, List<Permission>> toolPermissions,
             JsonMapper mapper) {
+        this(response, auth, ToolAccessPolicy.permissionsOnly(toolPermissions), mapper);
+    }
+
+    public ToolListFilteringHttpServletResponse(
+            HttpServletResponse response, Authentication auth, ToolAccessPolicy policy, JsonMapper mapper) {
         super(response);
         this.auth = auth;
-        this.toolPermissions = toolPermissions;
+        this.policy = policy;
         this.mapper = mapper;
     }
 
     @Override
     public PrintWriter getWriter() throws IOException {
         if (writer == null) {
-            writer = new PrintWriter(new SseFilterWriter(super.getWriter(), auth, toolPermissions, mapper));
+            writer = new PrintWriter(new SseFilterWriter(super.getWriter(), auth, policy, mapper));
         }
         return writer;
     }
@@ -80,18 +88,14 @@ public class ToolListFilteringHttpServletResponse extends HttpServletResponseWra
 
         private final PrintWriter delegate;
         private final Authentication auth;
-        private final Map<String, List<Permission>> toolPermissions;
+        private final ToolAccessPolicy policy;
         private final JsonMapper mapper;
         private final StringBuilder line = new StringBuilder();
 
-        SseFilterWriter(
-                PrintWriter delegate,
-                Authentication auth,
-                Map<String, List<Permission>> toolPermissions,
-                JsonMapper mapper) {
+        SseFilterWriter(PrintWriter delegate, Authentication auth, ToolAccessPolicy policy, JsonMapper mapper) {
             this.delegate = delegate;
             this.auth = auth;
-            this.toolPermissions = toolPermissions;
+            this.policy = policy;
             this.mapper = mapper;
         }
 
@@ -116,7 +120,7 @@ public class ToolListFilteringHttpServletResponse extends HttpServletResponseWra
             String body = text.substring(DATA_PREFIX.length(), text.length() - newline.length());
             String leadingSpace = body.startsWith(" ") ? " " : "";
             String json = body.substring(leadingSpace.length());
-            String filtered = ToolListFilter.filterEventData(mapper, json, auth, toolPermissions);
+            String filtered = ToolListFilter.filterEventData(mapper, json, auth, policy);
             delegate.write(DATA_PREFIX + leadingSpace + filtered + newline);
         }
 

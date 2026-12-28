@@ -27,6 +27,7 @@
 package io.jenkins.plugins.mcp.server.authz;
 
 import hudson.security.Permission;
+import io.jenkins.plugins.mcp.server.tool.ToolAccessPolicy;
 import io.modelcontextprotocol.server.McpStatelessServerHandler;
 import io.modelcontextprotocol.spec.McpStatelessServerTransport;
 import java.util.List;
@@ -41,17 +42,23 @@ import reactor.core.publisher.Mono;
 public class PermissionFilteringStatelessTransport implements McpStatelessServerTransport {
 
     private final McpStatelessServerTransport delegate;
-    private final Map<String, List<Permission>> toolPermissions;
+    private final ToolAccessPolicy policy;
 
+    /** @deprecated Use {@link #PermissionFilteringStatelessTransport(McpStatelessServerTransport, ToolAccessPolicy)}; this one ignores read-only mode. */
+    @Deprecated
     public PermissionFilteringStatelessTransport(
             McpStatelessServerTransport delegate, Map<String, List<Permission>> toolPermissions) {
+        this(delegate, ToolAccessPolicy.permissionsOnly(toolPermissions));
+    }
+
+    public PermissionFilteringStatelessTransport(McpStatelessServerTransport delegate, ToolAccessPolicy policy) {
         this.delegate = delegate;
-        this.toolPermissions = toolPermissions;
+        this.policy = policy;
     }
 
     @Override
     public void setMcpHandler(McpStatelessServerHandler mcpHandler) {
-        delegate.setMcpHandler(new PermissionFilteringStatelessHandler(mcpHandler, toolPermissions));
+        delegate.setMcpHandler(new PermissionFilteringStatelessHandler(mcpHandler, policy));
     }
 
     @Override

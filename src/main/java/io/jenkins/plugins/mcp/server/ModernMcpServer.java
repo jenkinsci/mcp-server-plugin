@@ -26,7 +26,7 @@
 
 package io.jenkins.plugins.mcp.server;
 
-import hudson.security.Permission;
+import io.jenkins.plugins.mcp.server.tool.ToolAccessPolicy;
 import io.jenkins.plugins.mcp.server.tool.ToolPermissions;
 import io.modelcontextprotocol.json.McpJsonMapper;
 import io.modelcontextprotocol.json.schema.JsonSchemaValidator;
@@ -89,7 +89,7 @@ final class ModernMcpServer {
             List<McpStatelessServerFeatures.SyncToolSpecification> tools,
             Map<String, McpStatelessServerFeatures.SyncPromptSpecification> prompts,
             Map<String, McpStatelessServerFeatures.SyncResourceSpecification> resources,
-            Map<String, List<Permission>> toolPermissions,
+            ToolAccessPolicy toolAccessPolicy,
             String serverName,
             String serverVersion,
             String instructions) {
@@ -99,7 +99,7 @@ final class ModernMcpServer {
                 .instructions(instructions)
                 .jsonMapper(mapper)
                 .feature(ToolsFeature.ofSync(
-                        toolRepository(mapper, tools, toolPermissions),
+                        toolRepository(mapper, tools, toolAccessPolicy),
                         mapper,
                         validator,
                         LIST_TTL_MS,
@@ -114,7 +114,7 @@ final class ModernMcpServer {
     private static McpSyncToolRepository toolRepository(
             McpJsonMapper mapper,
             List<McpStatelessServerFeatures.SyncToolSpecification> specs,
-            Map<String, List<Permission>> toolPermissions) {
+            ToolAccessPolicy toolAccessPolicy) {
         // Keeps the resolved order so tools/list is deterministic, as the spec asks.
         Map<String, McpSyncTool> tools = new LinkedHashMap<>();
         for (var spec : specs) {
@@ -152,10 +152,10 @@ final class ModernMcpServer {
         return new McpSyncToolRepository() {
             @Override
             public ToolsPage list(McpRequestContext ctx, String cursor) {
-                var auth = ToolPermissions.authenticationOf(ctx.transportContext());
+                var isVisible = toolAccessPolicy.visibleTo(ToolPermissions.authenticationOf(ctx.transportContext()));
                 return ToolsPage.of(tools.values().stream()
                         .map(McpSyncTool::definition)
-                        .filter(tool -> ToolPermissions.isVisible(tool.name(), auth, toolPermissions))
+                        .filter(tool -> isVisible.test(tool.name()))
                         .toList());
             }
 
@@ -163,7 +163,7 @@ final class ModernMcpServer {
             public McpSyncTool find(McpRequestContext ctx, String name) {
                 // A hidden tool looks unknown, the same as on tools/list.
                 var auth = ToolPermissions.authenticationOf(ctx.transportContext());
-                return ToolPermissions.isVisible(name, auth, toolPermissions) ? tools.get(name) : null;
+                return toolAccessPolicy.isVisible(name, auth) ? tools.get(name) : null;
             }
         };
     }

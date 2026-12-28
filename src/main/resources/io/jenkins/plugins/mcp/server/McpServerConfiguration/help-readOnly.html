@@ -1,0 +1,22 @@
+<div>
+  When checked, MCP clients only see, and can only call, tools that declare that they do not change Jenkins
+  (<code>readOnlyHint = true</code>). Tools such as <code>triggerBuild</code>, <code>cancelBuild</code>,
+  <code>rebuildBuild</code>, <code>replayBuild</code>, <code>updateBuild</code>, <code>createPipeline</code>
+  and <code>scanMultibranchPipeline</code> are hidden from <code>tools/list</code> and calls to them are
+  refused, even when the user behind the API token has the permissions to perform them.
+  <p>
+    This applies to every MCP endpoint (Streamable HTTP, SSE and stateless) and to tools contributed by
+    other plugins. A tool without a <code>readOnlyHint</code> of <code>true</code> is treated as one that
+    changes Jenkins. Only tools are covered: prompts and resources from other plugins are not filtered.
+    Clients on the 2026-07-28 protocol see a refused tool as unknown.
+  </p>
+  <p>
+    The change takes effect on the next MCP request, without a restart. Connected clients are told that
+    the tool list changed. A client that ignores that notice keeps showing its old list until it lists
+    the tools again, but calls to hidden tools are refused.
+  </p>
+  <p>
+    The system property <code>io.jenkins.plugins.mcp.server.Endpoint.readOnly=true</code> forces read-only
+    mode on regardless of this checkbox. It cannot switch read-only mode off.
+  </p>
+</div>

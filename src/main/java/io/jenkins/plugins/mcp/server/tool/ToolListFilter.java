@@ -30,6 +30,7 @@ import hudson.security.Permission;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import org.springframework.lang.Nullable;
 import org.springframework.security.core.Authentication;
 import tools.jackson.databind.JsonNode;
@@ -37,36 +38,61 @@ import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
-/** Removes from a {@code tools/list} result any tool the caller may not see (see {@link ToolPermissions#isAllowed}). */
+/** Removes from a {@code tools/list} result any tool the caller may not see (see {@link ToolAccessPolicy}). */
 public final class ToolListFilter {
 
     private ToolListFilter() {}
 
     /** Filters a {@code tools/list} JSON-RPC response; anything else, or nothing removed, comes back as-is. */
     public static McpSchema.JSONRPCResponse filter(
-            McpSchema.JSONRPCResponse response,
-            @Nullable Authentication auth,
-            Map<String, List<Permission>> toolPermissions) {
+            McpSchema.JSONRPCResponse response, @Nullable Authentication auth, ToolAccessPolicy policy) {
         if (response == null || !(response.result() instanceof McpSchema.ListToolsResult listToolsResult)) {
             return response;
         }
-        McpSchema.ListToolsResult filtered = filter(listToolsResult, auth, toolPermissions);
+        McpSchema.ListToolsResult filtered = filter(listToolsResult, auth, policy);
         return filtered == listToolsResult
                 ? response
                 : new McpSchema.JSONRPCResponse(response.jsonrpc(), response.id(), filtered, response.error());
     }
 
-    /** Filters a {@code tools/list} result, returning it unchanged when nothing is removed. */
-    public static McpSchema.ListToolsResult filter(
-            McpSchema.ListToolsResult result,
+    /** @deprecated Use {@link #filter(McpSchema.JSONRPCResponse, Authentication, ToolAccessPolicy)}. */
+    @Deprecated
+    public static McpSchema.JSONRPCResponse filter(
+            McpSchema.JSONRPCResponse response,
             @Nullable Authentication auth,
             Map<String, List<Permission>> toolPermissions) {
+        return filter(response, auth, ToolAccessPolicy.permissionsOnly(toolPermissions));
+    }
+
+    /** Filters a {@code tools/list} result, returning it unchanged when nothing is removed. */
+    public static McpSchema.ListToolsResult filter(
+            McpSchema.ListToolsResult result, @Nullable Authentication auth, ToolAccessPolicy policy) {
+        Predicate<String> isVisible = policy.visibleTo(auth);
         List<McpSchema.Tool> visible = result.tools().stream()
-                .filter(tool -> ToolPermissions.isVisible(tool.name(), auth, toolPermissions))
+                .filter(tool -> isVisible.test(tool.name()))
                 .toList();
         return visible.size() == result.tools().size()
                 ? result
                 : new McpSchema.ListToolsResult(visible, result.nextCursor(), result.meta());
+    }
+
+    /** @deprecated Use {@link #filter(McpSchema.ListToolsResult, Authentication, ToolAccessPolicy)}. */
+    @Deprecated
+    public static McpSchema.ListToolsResult filter(
+            McpSchema.ListToolsResult result,
+            @Nullable Authentication auth,
+            Map<String, List<Permission>> toolPermissions) {
+        return filter(result, auth, ToolAccessPolicy.permissionsOnly(toolPermissions));
+    }
+
+    /** @deprecated Use {@link #filterEventData(JsonMapper, String, Authentication, ToolAccessPolicy)}. */
+    @Deprecated
+    public static String filterEventData(
+            JsonMapper mapper,
+            String dataJson,
+            @Nullable Authentication auth,
+            Map<String, List<Permission>> toolPermissions) {
+        return filterEventData(mapper, dataJson, auth, ToolAccessPolicy.permissionsOnly(toolPermissions));
     }
 
     /**
@@ -75,19 +101,17 @@ public final class ToolListFilter {
      * anything unexpected, so other frames are left alone.
      */
     public static String filterEventData(
-            JsonMapper mapper,
-            String dataJson,
-            @Nullable Authentication auth,
-            Map<String, List<Permission>> toolPermissions) {
+            JsonMapper mapper, String dataJson, @Nullable Authentication auth, ToolAccessPolicy policy) {
         try {
             JsonNode root = mapper.readTree(dataJson);
             if (!(root.get("result") instanceof ObjectNode result)
                     || !(result.get("tools") instanceof ArrayNode tools)) {
                 return dataJson;
             }
+            Predicate<String> isVisible = policy.visibleTo(auth);
             ArrayNode kept = mapper.createArrayNode();
             for (JsonNode tool : tools) {
-                if (ToolPermissions.isVisible(tool.path("name").asString(), auth, toolPermissions)) {
+                if (isVisible.test(tool.path("name").asString())) {
                     kept.add(tool);
                 }
             }

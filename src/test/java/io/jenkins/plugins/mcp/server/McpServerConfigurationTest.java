@@ -132,4 +132,23 @@ class McpServerConfigurationTest {
         assertThat(client.getRawInitializeResult()).isInstanceOf(Map.class);
         return (Map<String, Object>) client.getRawInitializeResult();
     }
+
+    @Test
+    void readOnlySurvivesConfigRoundtrip(JenkinsRule jenkins) throws Exception {
+        McpServerConfiguration.get().setReadOnly(true);
+        jenkins.configRoundtrip();
+        assertThat(McpServerConfiguration.get().isReadOnly()).isTrue();
+
+        McpServerConfiguration.get().setReadOnly(false);
+        jenkins.configRoundtrip();
+        assertThat(McpServerConfiguration.get().isReadOnly()).isFalse();
+    }
+
+    @Test
+    void readOnlySurvivesReload(JenkinsRule jenkins) {
+        McpServerConfiguration.get().setReadOnly(true);
+
+        McpServerConfiguration reloaded = new McpServerConfiguration();
+        assertThat(reloaded.isReadOnly()).isTrue();
+    }
 }
