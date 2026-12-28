@@ -43,11 +43,15 @@ import io.jenkins.plugins.mcp.server.annotation.ToolParam;
 import io.jenkins.plugins.mcp.server.extensions.scm.GitScmUtil;
 import jakarta.annotation.Nullable;
 import java.net.URISyntaxException;
+import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import jenkins.branch.Branch;
+import jenkins.branch.BranchProjectFactory;
+import jenkins.branch.MultiBranchProject;
 import jenkins.model.Jenkins;
 import jenkins.scm.RunWithSCM;
 import jenkins.triggers.SCMTriggerItem;
@@ -61,6 +65,11 @@ public class JobScmExtension implements McpServerExtension {
     public static boolean isGitPluginInstalled() {
         var gitPlugin = Jenkins.get().getPluginManager().getPlugin("git");
         return gitPlugin != null && gitPlugin.isActive();
+    }
+
+    public static boolean isBranchApiPluginInstalled() {
+        var branchApiPlugin = Jenkins.get().getPluginManager().getPlugin("branch-api");
+        return branchApiPlugin != null && branchApiPlugin.isActive();
     }
 
     @Tool(
@@ -151,9 +160,10 @@ public class JobScmExtension implements McpServerExtension {
         }
 
         URIish uri = new URIish(scmUrl);
+        boolean branchApiInstalled = isBranchApiPluginInstalled();
 
         return Jenkins.get().getAllItems(Job.class).stream()
-                .filter(job -> matchesScm(job, uri, branch))
+                .filter(job -> matchesScm(job, uri, branch, branchApiInstalled))
                 .skip(skip)
                 .limit(limit)
                 .map(JobScmExtension::toSimpleJob)
@@ -177,13 +187,13 @@ public class JobScmExtension implements McpServerExtension {
     public record SimpleJob(
             String name, String displayName, String fullDisplayName, String fullName, String url, String lastResult) {}
 
-    private boolean matchesScm(Job<?, ?> project, URIish uri, String branch) {
+    private boolean matchesScm(Job<?, ?> project, URIish uri, String branch, boolean branchApiInstalled) {
         SCMTriggerItem scmTriggerItem = SCMTriggerItem.SCMTriggerItems.asSCMTriggerItem(project);
         if (scmTriggerItem == null) {
             return false;
         }
 
-        for (SCM scm : scmTriggerItem.getSCMs()) {
+        for (SCM scm : scmsToMatch(project, scmTriggerItem, branchApiInstalled)) {
             if (scm instanceof GitSCM) {
                 if (matchesGitSCM(project, (GitSCM) scm, uri, branch)) {
                     if (LOGGER.isLoggable(Level.FINE)) {
@@ -201,6 +211,35 @@ public class JobScmExtension implements McpServerExtension {
         }
 
         return false;
+    }
+
+    /**
+     * Returns the SCMs to compare for a job.
+     *
+     * <p>For a branch job of a multibranch project, this is the SCM of the branch, which is kept in the job
+     * configuration. {@link SCMTriggerItem#getSCMs()} would load the last build of the job instead. Doing that
+     * for every branch and merge request job makes the search slow on a controller with many of them.
+     *
+     * <p>A dead branch (a deleted branch or a closed pull or merge request whose job is still kept) only has a
+     * {@link hudson.scm.NullSCM}, so its repository is known only from its builds: it falls back to
+     * {@link SCMTriggerItem#getSCMs()}.
+     *
+     * <p>branch-api is an optional dependency. Without it, {@link MultiBranchProject} cannot be loaded, so the
+     * plugin check has to come before the {@code instanceof} check.
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static Collection<? extends SCM> scmsToMatch(
+            Job<?, ?> project, SCMTriggerItem scmTriggerItem, boolean branchApiInstalled) {
+        if (branchApiInstalled && project.getParent() instanceof MultiBranchProject multiBranchProject) {
+            BranchProjectFactory factory = multiBranchProject.getProjectFactory();
+            if (factory.isProject(project)) {
+                Branch branch = factory.getBranch(project);
+                if (branch != null && !(branch instanceof Branch.Dead) && branch.getScm() != null) {
+                    return List.of(branch.getScm());
+                }
+            }
+        }
+        return scmTriggerItem.getSCMs();
     }
 
     private boolean matchesGitSCM(Item project, GitSCM git, URIish uri, String branch) {
