@@ -35,8 +35,20 @@ import hudson.model.PasswordParameterDefinition;
 import hudson.model.RunParameterDefinition;
 import hudson.model.StringParameterDefinition;
 import hudson.model.TextParameterDefinition;
+import io.jenkins.plugins.mcp.server.McpParameterValueProvider;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
+import java.util.stream.Collectors;
+import jenkins.model.Jenkins;
 import lombok.extern.slf4j.Slf4j;
+import net.sf.json.JSONArray;
+import net.sf.json.JSONObject;
+import org.kohsuke.stapler.Stapler;
+import org.kohsuke.stapler.StaplerRequest2;
 
 /**
  * Factory class for creating parameter values from different parameter definitions.
@@ -44,6 +56,19 @@ import lombok.extern.slf4j.Slf4j;
  */
 @Slf4j
 public final class ParameterValueFactory {
+
+    private static final StaplerRequest2 UNAVAILABLE_STAPLER_REQUEST = (StaplerRequest2) Proxy.newProxyInstance(
+            StaplerRequest2.class.getClassLoader(), new Class<?>[] {StaplerRequest2.class}, (proxy, method, args) -> {
+                if (method.getDeclaringClass() == Object.class) {
+                    return switch (method.getName()) {
+                        case "toString" -> "UnavailableStaplerRequest2";
+                        case "hashCode" -> System.identityHashCode(proxy);
+                        case "equals" -> args != null && args.length == 1 && proxy == args[0];
+                        default -> throw new UnsupportedOperationException("No active Stapler request");
+                    };
+                }
+                throw new UnsupportedOperationException("No active Stapler request");
+            });
 
     public static final String GIT_PARAMETER_DEFINITION =
             "net.uaznia.lukanus.hudson.plugins.gitparameter.GitParameterDefinition";
@@ -62,6 +87,23 @@ public final class ParameterValueFactory {
      */
     public static ParameterValue createParameterValue(ParameterDefinition param, Object inputValue) {
         try {
+            Jenkins jenkins = Jenkins.getInstanceOrNull();
+            if (jenkins != null) {
+                for (McpParameterValueProvider provider : McpParameterValueProvider.all()) {
+                    if (provider.isApplicable(param)) {
+                        ParameterValue value = provider.createValue(param, inputValue);
+                        if (value == null) {
+                            log.warn(
+                                    "Parameter value provider {} returned null for parameter '{}' ({}); parameter will be omitted",
+                                    provider.getClass().getName(),
+                                    param.getName(),
+                                    param.getClass().getName());
+                        }
+                        return value;
+                    }
+                }
+            }
+
             if (isParameterDefinitionOf(param, GIT_PARAMETER_DEFINITION)) {
                 return createGitParameterValue(param, inputValue);
             } else if (isParameterDefinitionOf(param, LIST_GIT_BRANCHES_PARAMETER_DEFINITION)) {
@@ -88,9 +130,10 @@ public final class ParameterValueFactory {
             }
         } catch (Exception e) {
             log.warn(
-                    "Failed to create parameter value for {}: {}",
-                    param.getClass().getSimpleName(),
-                    e.getMessage());
+                    "Failed to create parameter value for '{}' ({})",
+                    param != null ? param.getName() : "<null>",
+                    param != null ? param.getClass().getSimpleName() : "<null>");
+            log.debug("Parameter creation failed with {}", e.getClass().getName());
             return null;
         }
     }
@@ -193,15 +236,19 @@ public final class ParameterValueFactory {
             }
             var method = param.getClass().getMethod("createValue", hudson.cli.CLICommand.class, String.class);
             try {
-                return (ParameterValue) method.invoke(param, null, inputValue);
-            } catch (java.lang.reflect.InvocationTargetException e) {
-                var cause = e.getTargetException();
+                ParameterValue value = (ParameterValue) method.invoke(param, null, inputValue);
+                if (value != null) {
+                    return value;
+                }
+            } catch (InvocationTargetException e) {
                 log.warn(
-                        "{} parameter '{}' rejected value '{}': {}",
+                        "{} parameter '{}' rejected CLI input; falling back to default",
                         paramTypeName,
+                        param.getName());
+                log.debug(
+                        "CLI parameter rejection exception type for '{}': {}",
                         param.getName(),
-                        inputValue,
-                        cause.getMessage());
+                        e.getTargetException().getClass().getName());
                 return param.getDefaultParameterValue();
             }
         } catch (NoSuchMethodException e) {
@@ -210,85 +257,49 @@ public final class ParameterValueFactory {
                     paramTypeName,
                     param.getName());
         } catch (Exception e) {
-            log.warn(
-                    "Failed to create {} parameter value for '{}': {}", paramTypeName, param.getName(), e.getMessage());
+            log.warn("Failed to create {} parameter value for '{}'", paramTypeName, param.getName());
+            log.debug(
+                    "CLI parameter creation error type for '{}': {}",
+                    param.getName(),
+                    e.getClass().getName());
         }
         return param.getDefaultParameterValue();
     }
 
     /**
-     * Attempts to create a parameter value for plugin parameter types using reflection.
+     * Attempts to create a parameter value for plugin parameter types using reflection, form submission, or CLI.
      * This allows support for custom parameter types without hardcoding them.
      */
     private static ParameterValue createPluginParameterValue(ParameterDefinition param, Object inputValue) {
         try {
-            // Try to use the createValue method if it exists
             if (inputValue != null) {
-                // First try with the input value
-                try {
-                    var method = param.getClass().getMethod("createValue", Object.class);
-                    if (method != null) {
-                        return (ParameterValue) method.invoke(param, inputValue);
-                    }
-                } catch (NoSuchMethodException e) {
-                    // Method doesn't exist, continue to next approach
+                ParameterValue directValue = tryDirectCreateValue(param, inputValue);
+                if (directValue != null) {
+                    return directValue;
                 }
 
-                // Try with String parameter
-                try {
-                    var method = param.getClass().getMethod("createValue", String.class);
-                    if (method != null) {
-                        return (ParameterValue) method.invoke(param, String.valueOf(inputValue));
-                    }
-                } catch (NoSuchMethodException e) {
-                    // Method doesn't exist, continue to next approach
+                // Prefer form conversion before CLI so comma-containing inputs (e.g. Extended Choice textbox/hidden)
+                // stay intact instead of being split on commas by CLI parsers.
+                ParameterValue formValue = tryFormParameterValue(param, inputValue);
+                if (formValue != null) {
+                    return formValue;
                 }
 
-                // Try with boolean parameter
-                if (inputValue instanceof Boolean) {
-                    try {
-                        var method = param.getClass().getMethod("createValue", boolean.class);
-                        if (method != null) {
-                            return (ParameterValue) method.invoke(param, inputValue);
-                        }
-                    } catch (NoSuchMethodException e) {
-                        // Method doesn't exist, continue to next approach
-                    }
+                ParameterValue cliValue = tryCliParameterValue(param, inputValue);
+                if (cliValue != null) {
+                    return cliValue;
                 }
 
-                // Try with List parameter (for multi-select parameters)
-                if (inputValue instanceof List) {
-                    try {
-                        var method = param.getClass().getMethod("createValue", List.class);
-                        if (method != null) {
-                            return (ParameterValue) method.invoke(param, inputValue);
-                        }
-                    } catch (NoSuchMethodException e) {
-                        // Method doesn't exist, continue to next approach
-                    }
-                }
-
-                // Try with String[] parameter (for multi-select parameters)
-                if (inputValue instanceof List) {
-                    try {
-                        List<?> list = (List<?>) inputValue;
-                        String[] array = list.stream().map(String::valueOf).toArray(String[]::new);
-                        var method = param.getClass().getMethod("createValue", String[].class);
-                        if (method != null) {
-                            return (ParameterValue) method.invoke(param, (Object) array);
-                        }
-                    } catch (NoSuchMethodException e) {
-                        // Method doesn't exist, continue to next approach
-                    }
-                }
+                log.warn(
+                        "Could not convert input for parameter '{}' ({}); falling back to default parameter value",
+                        param.getName(),
+                        param.getClass().getName());
             }
 
             // If all else fails, try to get the default value
             try {
                 var method = param.getClass().getMethod("getDefaultParameterValue");
-                if (method != null) {
-                    return (ParameterValue) method.invoke(param);
-                }
+                return (ParameterValue) method.invoke(param);
             } catch (NoSuchMethodException e) {
                 // Method doesn't exist
             }
@@ -300,10 +311,156 @@ public final class ParameterValueFactory {
 
         } catch (Exception e) {
             log.warn(
-                    "Failed to create plugin parameter value for {}: {}",
-                    param.getClass().getName(),
-                    e.getMessage());
+                    "Failed to create plugin parameter value for '{}' ({})",
+                    param.getName(),
+                    param.getClass().getName());
+            log.debug(
+                    "Plugin parameter conversion exception type for '{}': {}",
+                    param.getName(),
+                    e.getClass().getName());
             return null;
         }
+    }
+
+    private static ParameterValue tryDirectCreateValue(ParameterDefinition param, Object inputValue) {
+        ParameterValue value = invokeCreateValue(param, Object.class, inputValue);
+        if (value != null) {
+            return value;
+        }
+        value = invokeCreateValue(param, String.class, String.valueOf(inputValue));
+        if (value != null) {
+            return value;
+        }
+        if (inputValue instanceof Boolean) {
+            value = invokeCreateValue(param, boolean.class, inputValue);
+            if (value != null) {
+                return value;
+            }
+        }
+        if (inputValue instanceof List<?> list) {
+            value = invokeCreateValue(param, List.class, list);
+            if (value != null) {
+                return value;
+            }
+            String[] array = list.stream().map(String::valueOf).toArray(String[]::new);
+            value = invokeCreateValue(param, String[].class, array);
+            if (value != null) {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    private static ParameterValue invokeCreateValue(ParameterDefinition param, Class<?> argType, Object arg) {
+        try {
+            var method = param.getClass().getMethod("createValue", argType);
+            return (ParameterValue) method.invoke(param, arg);
+        } catch (NoSuchMethodException e) {
+            return null;
+        } catch (InvocationTargetException e) {
+            log.warn(
+                    "Parameter conversion via createValue({}) failed for '{}' ({}); trying fallback",
+                    argType.getSimpleName(),
+                    param.getName(),
+                    param.getClass().getName());
+            log.debug(
+                    "Parameter conversion failure exception type for '{}': {}",
+                    param.getName(),
+                    e.getTargetException().getClass().getName());
+            return null;
+        } catch (ReflectiveOperationException e) {
+            log.warn(
+                    "Failed to invoke createValue({}) for parameter '{}' ({})",
+                    argType.getSimpleName(),
+                    param.getName(),
+                    param.getClass().getName());
+            log.debug(
+                    "Reflective createValue invocation error type for '{}': {}",
+                    param.getName(),
+                    e.getClass().getName());
+            return null;
+        }
+    }
+
+    private static ParameterValue tryCliParameterValue(ParameterDefinition param, Object inputValue) {
+        String cliStringValue = toCliStringValue(inputValue);
+        try {
+            var method = param.getClass().getMethod("createValue", hudson.cli.CLICommand.class, String.class);
+            ParameterValue value = (ParameterValue) method.invoke(param, null, cliStringValue);
+            if (value != null) {
+                return value;
+            }
+        } catch (NoSuchMethodException e) {
+            return null;
+        } catch (InvocationTargetException e) {
+            log.warn(
+                    "{} parameter '{}' rejected CLI input; trying fallback",
+                    param.getClass().getSimpleName(),
+                    param.getName());
+            log.debug(
+                    "CLI parameter conversion exception type for '{}': {}",
+                    param.getName(),
+                    e.getTargetException().getClass().getName());
+            return null;
+        } catch (ReflectiveOperationException e) {
+            log.warn(
+                    "Failed to invoke CLI createValue for parameter '{}' ({})",
+                    param.getName(),
+                    param.getClass().getName());
+            log.debug(
+                    "Reflective CLI invocation error type for '{}': {}",
+                    param.getName(),
+                    e.getClass().getName());
+            return null;
+        }
+        return null;
+    }
+
+    private static ParameterValue tryFormParameterValue(ParameterDefinition param, Object inputValue) {
+        JSONObject json = new JSONObject();
+        json.put("name", param.getName());
+        if (inputValue instanceof Collection<?> collection) {
+            JSONArray array = new JSONArray();
+            collection.stream().map(String::valueOf).forEach(array::add);
+            json.put("value", array);
+        } else if (inputValue instanceof Object[] arrayInput) {
+            JSONArray array = new JSONArray();
+            Arrays.stream(arrayInput).map(String::valueOf).forEach(array::add);
+            json.put("value", array);
+        } else {
+            json.put("value", String.valueOf(inputValue));
+        }
+
+        StaplerRequest2 request =
+                Optional.ofNullable(Stapler.getCurrentRequest2()).orElse(UNAVAILABLE_STAPLER_REQUEST);
+        try {
+            return param.createValue(request, json);
+        } catch (AbstractMethodError e) {
+            log.debug(
+                    "{} parameter '{}' does not override form submission createValue; trying fallback",
+                    param.getClass().getSimpleName(),
+                    param.getName());
+            return null;
+        } catch (RuntimeException e) {
+            log.warn(
+                    "{} parameter '{}' form conversion failed; trying fallback",
+                    param.getClass().getSimpleName(),
+                    param.getName());
+            log.debug(
+                    "Form parameter conversion exception type for '{}': {}",
+                    param.getName(),
+                    e.getClass().getName());
+            return null;
+        }
+    }
+
+    private static String toCliStringValue(Object inputValue) {
+        if (inputValue instanceof Collection<?> collection) {
+            return collection.stream().map(String::valueOf).collect(Collectors.joining(","));
+        }
+        if (inputValue instanceof Object[] array) {
+            return Arrays.stream(array).map(String::valueOf).collect(Collectors.joining(","));
+        }
+        return String.valueOf(inputValue);
     }
 }
