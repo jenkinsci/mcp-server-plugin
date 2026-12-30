@@ -74,6 +74,12 @@
         <artifactId>json-schema-validator</artifactId>
         <version>3.0.9</version>
       </dependency>
+      <dependency>
+        <!-- Align transitive jspecify version from mcp-core 2.2.1 / reactor-core 3.9.0 with JUnit & Jenkins core -->
+        <groupId>org.jspecify</groupId>
+        <artifactId>jspecify</artifactId>
+        <version>1.0.1</version>
+      </dependency>
     </dependencies>
   </dependencyManagement>
   <dependencies>
