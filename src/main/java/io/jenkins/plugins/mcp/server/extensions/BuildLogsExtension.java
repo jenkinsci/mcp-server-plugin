@@ -117,7 +117,7 @@ public class BuildLogsExtension implements McpServerExtension {
                     Integer limit,
             @ToolParam(
                             description =
-                                    "Opaque cursor previously returned as 'nextCursor'. When set, reading resumes from that position; 'skip' is ignored and 'startLine', 'endLine' and 'totalLines' are reported as -1 (the cursor doesn't carry line numbers). The cursor is tied to the (job, buildNumber) it was issued for; passing it for a different build is rejected as invalid",
+                                    "Opaque cursor previously returned as 'nextCursor'. When set, reading resumes from that position; 'skip' is ignored and 'startLine', 'endLine' and 'totalLines' are reported as -1 (the cursor doesn't carry line numbers). The cursor is tied to the (job, buildNumber) it was issued for; passing it for a different job or build is rejected as invalid",
                             required = false)
                     String cursor) {
         if (limit == null || limit == 0) {
@@ -299,7 +299,7 @@ public class BuildLogsExtension implements McpServerExtension {
         // Cursor: jump to the byte offset and ignore skip. We don't know the line numbers at an
         // arbitrary offset, so startLine/endLine/totalLines all come back as -1.
         if (cursor != null && !cursor.isEmpty()) {
-            long byteOffset = decodeCursor(cursor, run.getNumber());
+            long byteOffset = decodeCursor(cursor, run.getParent().getFullName(), run.getNumber());
             return readForward(run, charset, byteOffset, 0L, absLimit, false, 0L);
         }
 
@@ -325,40 +325,46 @@ public class BuildLogsExtension implements McpServerExtension {
     }
 
     /**
-     * Cursor format: base64url of {@code "<buildNumber>:<byteOffset>"}. The build number is in there so
-     * a cursor accidentally replayed against a different build is rejected up front rather than handing
-     * back unrelated bytes from another build's log.
+     * Cursor format: base64url of {@code "<buildNumber>:<byteOffset>:<jobFullName>"} encoded in
+     * UTF-8. Both the build number and job full name are included so a cursor accidentally replayed
+     * against a different job or build is rejected up front rather than handing back unrelated
+     * bytes from another log.
      */
-    private static String encodeCursor(int buildNumber, long byteOffset) {
-        String raw = buildNumber + ":" + byteOffset;
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(raw.getBytes(StandardCharsets.US_ASCII));
+    private static String encodeCursor(String jobFullName, int buildNumber, long byteOffset) {
+        String raw = buildNumber + ":" + byteOffset + ":" + jobFullName;
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(raw.getBytes(StandardCharsets.UTF_8));
     }
 
-    private static long decodeCursor(String cursor, int expectedBuildNumber) {
+    private static long decodeCursor(String cursor, String expectedJobFullName, int expectedBuildNumber) {
         String raw;
         try {
-            raw = new String(Base64.getUrlDecoder().decode(cursor), StandardCharsets.US_ASCII);
+            raw = new String(Base64.getUrlDecoder().decode(cursor), StandardCharsets.UTF_8);
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Invalid cursor", e);
         }
-        int sep = raw.indexOf(':');
-        if (sep <= 0) {
+        int firstSep = raw.indexOf(':');
+        if (firstSep <= 0) {
+            throw new IllegalArgumentException("Invalid cursor");
+        }
+        int secondSep = raw.indexOf(':', firstSep + 1);
+        if (secondSep <= firstSep + 1 || secondSep == raw.length() - 1) {
             throw new IllegalArgumentException("Invalid cursor");
         }
         int buildNumber;
         long byteOffset;
         try {
-            buildNumber = Integer.parseInt(raw, 0, sep, 10);
-            byteOffset = Long.parseLong(raw, sep + 1, raw.length(), 10);
+            buildNumber = Integer.parseInt(raw, 0, firstSep, 10);
+            byteOffset = Long.parseLong(raw, firstSep + 1, secondSep, 10);
         } catch (NumberFormatException e) {
             throw new IllegalArgumentException("Invalid cursor", e);
         }
+        String jobFullName = raw.substring(secondSep + 1);
         if (byteOffset < 0) {
             throw new IllegalArgumentException("Invalid cursor: negative byte offset");
         }
-        if (buildNumber != expectedBuildNumber) {
-            throw new IllegalArgumentException("Cursor was issued for build #" + buildNumber + ", but build #"
-                    + expectedBuildNumber + " was requested");
+        if (!jobFullName.equals(expectedJobFullName) || buildNumber != expectedBuildNumber) {
+            throw new IllegalArgumentException("Cursor was issued for job '" + jobFullName + "' build #" + buildNumber
+                    + ", but job '" + expectedJobFullName + "' build #" + expectedBuildNumber + " was requested");
         }
         return byteOffset;
     }
@@ -382,7 +388,8 @@ public class BuildLogsExtension implements McpServerExtension {
         if (startByte >= end) {
             // Cursor is already at the end. If the build is still going, hand back the same offset so
             // the caller can poll for what gets appended next; if it's done, there's nothing left.
-            String nextCursor = run.isLogUpdated() ? encodeCursor(run.getNumber(), startByte) : null;
+            String nextCursor =
+                    run.isLogUpdated() ? encodeCursor(run.getParent().getFullName(), run.getNumber(), startByte) : null;
             return new BuildLogResponse(List.of(), false, -1, -1, -1, nextCursor);
         }
         long start = System.currentTimeMillis();
@@ -398,7 +405,9 @@ public class BuildLogsExtension implements McpServerExtension {
         long nextByteOffset = more
                 ? startByte + collector.captureEndOffset
                 : (run.isLogUpdated() ? startByte + collector.rawBytesConsumed : -1);
-        String nextCursor = nextByteOffset >= 0 ? encodeCursor(run.getNumber(), nextByteOffset) : null;
+        String nextCursor = nextByteOffset >= 0
+                ? encodeCursor(run.getParent().getFullName(), run.getNumber(), nextByteOffset)
+                : null;
         long startLine = !knowLineNumbers || lines.isEmpty() ? -1 : baseLine + 1;
         long endLine = !knowLineNumbers || lines.isEmpty() ? -1 : baseLine + lines.size();
         if (log.isDebugEnabled()) {
@@ -504,7 +513,9 @@ public class BuildLogsExtension implements McpServerExtension {
         // If we're caught up but the build is still going, return a cursor pointing at the end of the
         // snapshot so the caller can come back later and pick up whatever was written in between.
         long nextByteOffset = more ? lastEndOffset : (run.isLogUpdated() ? endOfSnapshot : -1);
-        String nextCursor = nextByteOffset >= 0 ? encodeCursor(run.getNumber(), nextByteOffset) : null;
+        String nextCursor = nextByteOffset >= 0
+                ? encodeCursor(run.getParent().getFullName(), run.getNumber(), nextByteOffset)
+                : null;
         long startLine = lines.isEmpty() ? -1 : resolvedSkip + 1;
         long endLine = lines.isEmpty() ? -1 : endExclusive;
         if (log.isDebugEnabled()) {
