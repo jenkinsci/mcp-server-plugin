@@ -493,6 +493,36 @@ public class DefaultMcpServer implements McpServerExtension {
 
     @Tool(
             description =
+                    "List items currently waiting in the Jenkins build queue, including their queue ID, task details, and why they are waiting or blocked. Only items for jobs the caller can read are returned.",
+            treePruneSupported = true,
+            annotations = @Tool.Annotations(readOnlyHint = true, destructiveHint = false))
+    public List<QueueItem> getQueueItems(
+            @ToolParam(description = "The 0 based starting index; if not specified, starts from 0", required = false)
+                    Integer skip,
+            @ToolParam(
+                            description =
+                                    "The maximum number of items to return. If not specified, returns 20 items. Cannot exceed 50 items.",
+                            required = false)
+                    Integer limit) {
+        if (skip == null || skip < 0) {
+            skip = 0;
+        }
+        if (limit == null || limit <= 0 || limit > 50) {
+            limit = 20;
+        }
+        // Filter by Item.READ before pagination so unreadable jobs are never leaked (directly or via
+        // page gaps/counts). Hide non-AccessControlled tasks the same way getQueueItem does.
+        return Arrays.stream(Jenkins.get().getQueue().getItems())
+                .filter(item -> item.task instanceof AccessControlled ac && ac.hasPermission(Item.READ))
+                .sorted(Comparator.comparingLong(Queue.Item::getId))
+                .skip(skip)
+                .limit(limit)
+                .map(QueueItem.class::cast)
+                .toList();
+    }
+
+    @Tool(
+            description =
                     "Rebuild a Jenkins build: re-run it with the same parameters and the same trigger causes (for example a GitLab or GitHub webhook), like the Rebuild button. To re-run the original Pipeline script, use getReplayScripts and replayBuild. Returns the queue item for the new build.",
             treePruneSupported = true)
     public QueueItem rebuildBuild(
