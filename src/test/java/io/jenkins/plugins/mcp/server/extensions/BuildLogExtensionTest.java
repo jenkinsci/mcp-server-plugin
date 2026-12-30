@@ -470,6 +470,59 @@ public class BuildLogExtensionTest {
     }
 
     @McpClientTest
+    void testGetBuildLogRejectsCursorFromDifferentJob(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        WorkflowJob jobA = jenkins.createProject(WorkflowJob.class, "cursor-scope-job-a");
+        jobA.setDefinition(new CpsFlowDefinition("for (int i = 1; i <= 10; i++) { echo \"JOB-A-\" + i }", true));
+        jobA.scheduleBuild2(0).get();
+
+        WorkflowJob jobB = jenkins.createProject(WorkflowJob.class, "cursor-scope-job-b");
+        jobB.setDefinition(new CpsFlowDefinition("for (int i = 1; i <= 10; i++) { echo \"JOB-B-\" + i }", true));
+        jobB.scheduleBuild2(0).get();
+
+        await().atMost(10, SECONDS).until(() -> jobA.getLastBuild() != null && jobB.getLastBuild() != null);
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            Map<String, Object> params = new HashMap<>();
+            params.put("jobFullName", jobA.getFullName());
+            params.put("buildNumber", 1);
+            params.put("limit", 2);
+            Map<String, Object> page = readResult(client, "getBuildLog", params);
+            String cursor = (String) page.get("nextCursor");
+            assertThat(cursor).isNotNull();
+
+            // Reusing jobA's cursor against jobB build #1 must be rejected
+            Map<String, Object> wrongJob = new HashMap<>();
+            wrongJob.put("jobFullName", jobB.getFullName());
+            wrongJob.put("buildNumber", 1);
+            wrongJob.put("cursor", cursor);
+            var response = client.callTool(new McpSchema.CallToolRequest("getBuildLog", wrongJob));
+            assertThat(response.isError()).isTrue();
+        }
+    }
+
+    @McpClientTest
+    void testGetBuildLogRejectsLegacyUnscopedCursor(
+            JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder) throws Exception {
+        WorkflowJob project = jenkins.createProject(WorkflowJob.class, "cursor-legacy-job");
+        project.setDefinition(new CpsFlowDefinition("for (int i = 1; i <= 10; i++) { echo \"LEGACY-\" + i }", true));
+        project.scheduleBuild2(0).get();
+        await().atMost(10, SECONDS).until(() -> project.getLastBuild() != null);
+
+        try (var client = jenkinsMcpClientBuilder.jenkins(jenkins).build()) {
+            String legacyCursor = java.util.Base64.getUrlEncoder()
+                    .withoutPadding()
+                    .encodeToString("1:10".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            Map<String, Object> params = new HashMap<>();
+            params.put("jobFullName", project.getFullName());
+            params.put("buildNumber", 1);
+            params.put("cursor", legacyCursor);
+            var response = client.callTool(new McpSchema.CallToolRequest("getBuildLog", params));
+            assertThat(response.isError()).isTrue();
+        }
+    }
+
+    @McpClientTest
     void testTailReadReportsExactTotalLines(JenkinsRule jenkins, JenkinsMcpClientBuilder jenkinsMcpClientBuilder)
             throws Exception {
         WorkflowJob project = jenkins.createProject(WorkflowJob.class, "tail-total-job");
